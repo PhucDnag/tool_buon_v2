@@ -26,6 +26,9 @@ public final class TradeConfirmationTest {
         npc.strChatPopup="Ta chỉ còn 3 viên kim cương, 3 viên riuby, 3 viên saphia";
         live.chat(npc); live.tick(null,2000); return live;
     }
+    static mVector fourCargo() {
+        mVector list=new mVector(); for(int i=0;i<4;i++) list.addElement(new Item()); return list;
+    }
     static mVector sixCargo() {
         mVector list=new mVector(); for(int i=0;i<6;i++) list.addElement(new Item()); return list;
     }
@@ -980,6 +983,155 @@ public final class TradeConfirmationTest {
         live.tick(replacement,5500);
         check(GameScreen.player.xStopMove<=replacement.x+35,
             "Picking up distant gems first reunites with animal instead of walking away without a leash");
+
+        // Regression test: Animal inventory query during TO_SELL or after manualInput must always remain hidden
+        live=start();
+        beast=new MainObject(); beast.ID=9950; beast.name="Lừa vàng"; beast.x=200; beast.y=200;
+        live.engine.state=TradeEngine.TO_SELL; live.view.cargo=-1; live.view.full=false;
+        live.tick(beast,3000);
+        live.manualInput(); // User click or key resets cargoRequestAnimal
+        check(live.cargoShop(fourCargo(),13,11,"Lừa vàng"),"Accept cargo even after manual input during TO_SELL");
+        check(live.hasHiddenShop(),"Cargo shop during TO_SELL must be marked hidden");
+        check(live.takeHiddenShop(),"takeHiddenShop consumes the hidden shop suppression flag");
+        check(!live.hasHiddenShop(),"Hidden shop flag is cleared after consumption");
+        live.tick(beast,3200);
+        check(live.view.cargo==4,"Cargo count updated from 4 diamonds without opening UI");
+
+        // Death: unrelated menus/dialogs must not trigger village revive while a revive item exists.
+        live=start();
+        Item cross=new Item(); cross.Id=70; cross.ItemCatagory=4; cross.itemName="Thánh giá"; cross.numPotion=3;
+        Item.VecInvetoryPlayer.addElement(cross);
+        beast=new MainObject(); beast.ID=9960; beast.name="Lừa vàng"; beast.x=200; beast.y=200;
+        live.engine.state=TradeEngine.TO_SELL; live.view.cargo=4; live.tick(beast,3000);
+        GameScreen.player.hp=0;
+        live.tick(beast,3100);
+        int homes=net.revives;
+        GameCanvas.menu2.isShowMenu=true;
+        mVector lateAnimalMenu=options("Hành trang"); lateAnimalMenu.addElement(new iCommand("Tăng tốc"));
+        GameCanvas.menu2.menuItems=lateAnimalMenu;
+        live.menu(lateAnimalMenu,0,-56,null); live.tick(beast,3200);
+        check(net.revives==homes && !GameCanvas.menu2.isShowMenu,
+            "Late animal menu while dead is closed without going to village");
+        dialog=new Object(); GameCanvas.currentDialog=dialog;
+        live.dialog(dialog,"Bạn đã bị quái vật hạ gục",options("Ok")); live.tick(beast,3300);
+        check(net.revives==homes,"Unrelated death notice does not force village revive");
+        GameCanvas.currentDialog=null;
+        live.tick(beast,20000);
+        check(net.revives==homes+1 && net.lastGohomeType==1,"Engine uses the revive item (in-place) after the delay");
+        mVector reviveMenu=options("Dùng vật phẩm hồi sinh"); reviveMenu.addElement(new iCommand("Hồi sinh với 2 Ngọc"));
+        int menusBefore=net.menuCalls;
+        live.menu(reviveMenu,1,7,null); live.tick(beast,20100);
+        check(net.menuCalls==menusBefore+1 && net.lastIndex==0 && net.revives==homes+1,
+            "Revive menu selects the item option, never the gem option or village");
+        Item.VecInvetoryPlayer.removeElement(cross);
+        GameCanvas.menu2.isShowMenu=true; GameCanvas.menu2.menuItems=reviveMenu;
+        live.menu(reviveMenu,1,7,null); live.tick(beast,20200);
+        check(net.lastGohomeType==0,"Without revive items the revive menu leads to village revive");
+        GameScreen.player.hp=100; GameCanvas.menu2.isShowMenu=false; GameCanvas.menu2.menuItems=null;
+
+        // RECALL must open the animal menu and choose recall, not "Hành trang".
+        live=start();
+        Item.VecInvetoryPlayer.removeAllElements();
+        beast=new MainObject(); beast.ID=9970; beast.name="Lừa vàng"; beast.x=200; beast.y=200;
+        live.tick(beast,3000);
+        live.view.cargo=0; live.view.full=false;
+        live.engine.state=TradeEngine.WAIT_RECALL; live.recall(); live.tick(beast,5000);
+        mVector recallMenu=options("Hành trang"); recallMenu.addElement(new iCommand("Thu hồi thú"));
+        menusBefore=net.menuCalls;
+        live.menu(recallMenu,0,-56,null); live.tick(beast,5100);
+        check(net.menuCalls==menusBefore+1 && net.lastIndex==1,"Recall menu selects recall instead of reopening inventory");
+
+        // Auto-buy brown horse ("Ngựa nâu") at NPC Mr Paul in Khu phía Tây when out of mount
+        TradeConfig mountCfg=new TradeConfig(); mountCfg.autoMount=true;
+        live=start(mountCfg);
+        live.engine.state=TradeEngine.TO_MARKET;
+        GameCanvas.loadmap.idMap=8; GameCanvas.loadmap.nameMap="Làng Sói Trắng";
+        GameScreen.player.typeMount=-1;
+        GameScreen.Vecplayers.removeAllElements();
+        live.tick(null,10000);
+        check(live.isBuyingMount(),"Starts buying Ngựa nâu when autoMount is enabled and inventory has no mount");
+        GameCanvas.loadmap.idMap=45; GameCanvas.loadmap.nameMap="Khu phía Tây";
+        MainObject mrPaul=new MainObject(); mrPaul.ID=88; mrPaul.typeObject=2; mrPaul.name="Mr Paul";
+        mrPaul.x=200; mrPaul.y=200; GameScreen.Vecplayers.addElement(mrPaul);
+        int shopsBefore=net.shopCalls;
+        live.tick(null,12000);
+        check(net.shopCalls==shopsBefore+1 && net.lastNpc==88,"Opens NPC Mr Paul at Khu phía Tây");
+        mVector paulMenu=options("Cửa hàng thú cưỡi");
+        menusBefore=net.menuCalls;
+        live.menu(paulMenu,2,88,"Mr Paul");
+        live.tick(null,12200);
+        check(net.menuCalls==menusBefore+1 && net.lastNpc==88 && net.lastIndex==0,"Selects mount shop option in Mr Paul menu");
+        mVector paulShop=new mVector();
+        Item brownHorse=new Item(); brownHorse.Id=301; brownHorse.ItemCatagory=4; brownHorse.itemName="Ngựa nâu"; brownHorse.numPotion=1;
+        paulShop.addElement(brownHorse);
+        live.shop(paulShop,5,0);
+        check(live.hasHiddenShop(),"Mr Paul shop stays hidden during auto mount purchase");
+        int buysBefore=net.buyCalls;
+        live.tick(null,14000);
+        check(net.buyCalls==buysBefore+1 && net.lastShop==5 && net.lastItem==301 && net.lastQuantity==1,
+            "Sends buy_item for Ngựa nâu from Mr Paul shop");
+        Item.VecInvetoryPlayer.addElement(brownHorse);
+        live.tick(null,14200);
+        check(!live.isBuyingMount() && mountCfg.mountItem==301 && "Ngựa nâu".equals(mountCfg.mountName),
+            "Finishes mount restock, equips config to Ngựa nâu, and resumes trading");
+
+        // Full Kim Cương -> Rubi -> Saphia cascade until animal is 100% full (24/24 on Bò vàng)
+        {
+            GameCanvas.menu2.isShowMenu=false; GameCanvas.currentDialog=null;
+            GameCanvas.loadmap.idMap=19; GameCanvas.loadmap.nameMap="Cửa Biển";
+            GameScreen.player=new Player(); GameScreen.player.x=200; GameScreen.player.y=200;
+            GameScreen.Vecplayers.removeAllElements(); Item.VecInvetoryPlayer.removeAllElements();
+            MainObject dylan=new MainObject(); dylan.ID=5; dylan.typeObject=2; dylan.name="Dylan"; dylan.x=200; dylan.y=200;
+            GameScreen.Vecplayers.addElement(dylan);
+            Item cowItem=new Item(); cowItem.Id=242; cowItem.ItemCatagory=4; cowItem.itemName="Bò vàng"; cowItem.numPotion=1;
+            Item.VecInvetoryPlayer.addElement(cowItem);
+            TradeConfig cascadeCfg=new TradeConfig(); cascadeCfg.market=1; cascadeCfg.gem=0; cascadeCfg.animal=2; // Kim Cương + Bò vàng (24)
+            LiveTrade cascade=new LiveTrade(cascadeCfg,new MapGraph());
+            cascade.toggle(1000); cascade.tick(null,1000);
+            dylan.strChatPopup="Ta chỉ còn 20 viên saphia 2 viên ruby 2 viên kim cương 150 Ngọc trai đen mà thôi";
+            cascade.chat(dylan); cascade.tick(null,2000);
+            MainObject cow=new MainObject(); cow.ID=700; cow.name="clankhach"; cow.x=200; cow.y=200; cow.hp=400000; cow.maxHp=400000;
+            cascade.tick(cow,2500); cascade.tick(cow,2700);
+            mVector allGemsShop=new mVector();
+            Item kc=new Item(); kc.Id=81; kc.ItemCatagory=4; kc.itemName="Kim Cương"; allGemsShop.addElement(kc);
+            Item rb=new Item(); rb.Id=83; rb.ItemCatagory=4; rb.itemName="Ruby"; allGemsShop.addElement(rb);
+            Item sp=new Item(); sp.Id=82; sp.ItemCatagory=4; sp.itemName="Saphia"; allGemsShop.addElement(sp);
+            cascade.shop(allGemsShop,0,0);
+            long t=3000;
+            // Buy 2 Kim Cương -> proactive stock hits 0 -> re-queries Dylan -> switches to Rubi
+            cascade.tick(cow,t); check(net.lastItem==81,"Cascade starts with Kim Cương #1");
+            cascade.serverText("Mua thành công"); cascade.tick(cow,t+100);
+            t+=1000; cascade.tick(cow,t); check(net.lastItem==81,"Cascade buys Kim Cương #2");
+            cascade.serverText("Mua thành công"); cascade.tick(cow,t+100);
+            cascade.tick(cow,t+200);
+            check(cascade.engine.state==TradeEngine.STOCK && cascade.view.cargo==2,
+                "After buying last reported Kim Cương (2/24), immediately re-queries stock");
+            dylan.strChatPopup="Ta chỉ còn 20 viên saphia 2 viên ruby mà thôi";
+            cascade.chat(dylan); cascade.tick(cow,t+400); cascade.tick(cow,t+500);
+            t+=1000; cascade.tick(cow,t);
+            check(cascade.engine.gem==1 && net.lastItem==83,"Automatically switches from Kim Cương to Rubi");
+            // Suppose another player bought the 2nd Rubi, so after 1 Rubi Dylan replies "Hết Ruby" or ambiguous "Không thể mua"
+            cascade.serverText("Mua thành công"); cascade.tick(cow,t+100);
+            t+=1000; cascade.tick(cow,t);
+            Object ambig=new Object(); GameCanvas.currentDialog=ambig;
+            cascade.dialog(ambig,"Không thể mua",options("Ok")); cascade.tick(cow,t+100);
+            check(cascade.engine.state==TradeEngine.STOCK && !cascade.view.full && cascade.view.cargo==3,
+                "Ambiguous 'Không thể mua' at 3/24 on freshly summoned Bò vàng checks fallback gems instead of leaving partial");
+            // Even if Dylan's chat was stale and still mentioned 1 ruby, depletedGemsMask forces moving to Saphia!
+            dylan.strChatPopup="Ta chỉ còn 25 viên saphia 1 viên ruby mà thôi";
+            cascade.chat(dylan); cascade.tick(cow,t+300); cascade.tick(cow,t+400);
+            check(cascade.engine.gem==2,"Depleted Rubi advances cleanly to Saphia even if NPC chat was stale");
+            // Fill remaining 21 slots (cargo 3 -> 24) with Saphia
+            for (int c=4;c<=24;c++) {
+                t+=1000; cascade.tick(cow,t);
+                check(net.lastItem==82,"Filling remaining capacity with Saphia ("+c+"/24)");
+                cascade.serverText("Mua thành công"); cascade.tick(cow,t+100);
+            }
+            cascade.tick(cow,t+200);
+            check(cascade.view.cargo==24 && cascade.view.full && cascade.engine.state==TradeEngine.TO_SELL,
+                "Freshly summoned Bò vàng immediately detects 24/24 full and starts escorting to Graham");
+        }
+
         System.out.println("PASS trade confirmation and purchasing: "+checks+" assertions");
     }
 }

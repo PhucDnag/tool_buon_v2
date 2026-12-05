@@ -42,6 +42,36 @@ public final class ClientMod {
     private static final RuntimeMaintenance maintenance=new RuntimeMaintenance();
     private static long lastNetworkActivity;
     private static long nextErrorLog;
+    private static long nextCachePrune;
+    private static long nextEffectTrim;
+    private static void pruneRuntimeCaches(long now,boolean lowDetail) {
+        if (lowDetail && now>=nextEffectTrim) {
+            nextEffectTrim=now+10000L;
+            try {
+                trimVector(GameScreen.vecEffInMap,16);
+                trimVector(GameScreen.vecStep,16);
+                trimVector(GameScreen.vecWeather,8);
+                trimVector(GameScreen.vecHightEffAuto,16);
+                trimVector(GameScreen.VecNum,16);
+            } catch (Throwable ignored) {}
+        }
+        if (now<nextCachePrune) return;
+        nextCachePrune=now+60000L;
+        try {
+            if (GameObjects.MainMonster.HashImageMonster!=null) GameObjects.ObjectData.checkDelHash(GameObjects.MainMonster.HashImageMonster);
+            if (GameScreen.HashImageItemMap!=null) GameObjects.ObjectData.checkDelHash(GameScreen.HashImageItemMap);
+            if (GameScreen.HashImageNPC!=null) GameObjects.ObjectData.checkDelHash(GameScreen.HashImageNPC);
+            if (Item.HashImageIconClan!=null) GameObjects.ObjectData.checkDelHash(Item.HashImageIconClan);
+            if (Item.HashImageItem!=null) GameObjects.ObjectData.checkDelHash(Item.HashImageItem);
+            if (Item.HashImagePotion!=null) GameObjects.ObjectData.checkDelHash(Item.HashImagePotion);
+            if (Item.HashImageMaterial!=null) GameObjects.ObjectData.checkDelHash(Item.HashImageMaterial);
+            if (Item.HashImageMount!=null) GameObjects.ObjectData.checkDelHash(Item.HashImageMount);
+            if (GameObjects.Pet.HashImagePet!=null) GameObjects.ObjectData.checkDelHash(GameObjects.Pet.HashImagePet);
+        } catch (Throwable ignored) {}
+    }
+    private static void trimVector(mVector v,int limit) {
+        if (v!=null && v.size()>limit) v.removeAllElements();
+    }
     public static boolean shouldPaint() { return maintenance.paint(System.currentTimeMillis()); }
     private static void pollManager(long now) {
         int command=managerControl.poll(System.getProperty("phuc.control"),now);
@@ -371,16 +401,17 @@ public final class ClientMod {
         }
         checkInput();
         long now=System.currentTimeMillis(); if (now<nextTick) return; nextTick=now+50;
-        maintenance.update(now,System.getProperty("phuc.control"),live.earnings,
-                !Session_ME.gI().connecting && GameCanvas.currentDialog==null && !reconnecting
-                && (!live.active() || live.engine.state==TradeEngine.PAUSED || live.engine.state==TradeEngine.STOCK));
-        maintenance.checkMemory(now,!Session_ME.gI().connecting && !reconnecting
-                && GameCanvas.currentDialog==null && (!live.active()
-                || live.engine.state==TradeEngine.PAUSED || live.engine.state==TradeEngine.STOCK));
+        boolean safeGc=!Session_ME.gI().connecting && GameCanvas.currentDialog==null && !reconnecting
+                && (!live.active() || live.engine.state==TradeEngine.PAUSED || live.engine.state==TradeEngine.STOCK
+                    || (live.engine.state==TradeEngine.TO_MARKET && animal==null));
+        maintenance.update(now,System.getProperty("phuc.control"),live.earnings,safeGc);
+        maintenance.checkMemory(now,safeGc);
+        pruneRuntimeCaches(now,config.lowDetail);
         maintenance.health(now,System.getProperty("phuc.control"),
                 Session_ME.gI().isConnected() && GameCanvas.currentScreen==GameCanvas.game && !reconnecting);
         try {
             pollManager(now);
+            dismissBlockingScreens();
             if (GameCanvas.currentScreen==GameCanvas.selectChar) {
                 if (selectCharScreenEnteredTime==0) selectCharScreenEnteredTime=now;
                 if (!reconnecting && Session_ME.gI().isConnected() && !slotAttempted && config.charSlot>=0 && config.charSlot<3) {
@@ -434,7 +465,9 @@ public final class ClientMod {
                 reconnecting=true; selectionSent=false; reconnectAt=now+1000;
             }
             reconnect(now);
-            boolean inGame=EntryGate.inWorld(Session_ME.gI().isConnected(),GameCanvas.currentScreen==GameCanvas.game,
+            boolean onGameOrOverlay=GameCanvas.currentScreen==GameCanvas.game
+                    || (entryObserved && GameCanvas.currentScreen!=GameCanvas.login && GameCanvas.currentScreen!=GameCanvas.selectChar);
+            boolean inGame=EntryGate.inWorld(Session_ME.gI().isConnected(),onGameOrOverlay,
                     GameScreen.player!=null,GameCanvas.loadmap!=null && GameCanvas.loadmap.mapW>0 && GameCanvas.loadmap.mapH>0,reconnecting);
             if (inGame && !entryObserved) ConnectionTrace.event("ENTER_GAME map="+GameCanvas.loadmap.idMap);
             entryObserved=inGame;
@@ -446,6 +479,10 @@ public final class ClientMod {
                 charId=p.ID; if (config.savedCharacter!=charId) { config.savedCharacter=charId; save(); }
             }
             animal=OwnedAnimal.find(p,GameScreen.Vecplayers);
+            if (live.active() && animal!=null && GameScreen.ObjFocus==animal
+                    && (GameCanvas.menu2==null || !GameCanvas.menu2.isShowMenu)) {
+                GameScreen.ObjFocus=null;
+            }
             live.navigation.observe(now);
             if (resumePending && GameCanvas.currentScreen==GameCanvas.game) {
                 if (!live.active()) live.toggle(now);
@@ -478,13 +515,28 @@ public final class ClientMod {
                 if (live.travel(route,now)) { route=null; status="Đã đến map"; }
                 else status=live.navigation.status;
             }
-            if (config.autoMount && config.mountItem<0 && Item.VecInvetoryPlayer!=null) {
+            if (config.autoMount && Item.VecInvetoryPlayer!=null) {
+                Item activeMount=null;
+                boolean named=config.mountName!=null && config.mountName.length()>0 && !config.mountName.equals("Chưa chọn");
                 for (int i=0;i<Item.VecInvetoryPlayer.size();i++) {
                     Item candidate=(Item)Item.VecInvetoryPlayer.elementAt(i);
-                    if (isMountItem(candidate) && (config.mountName.length()==0 || config.mountName.equalsIgnoreCase(candidate.itemName))) {
-                        config.mountItem=candidate.Id; break;
+                    if (isMountItem(candidate) && (candidate.ItemCatagory!=4 || candidate.numPotion>0)) {
+                        if (config.mountItem>=0 && candidate.Id==config.mountItem) { activeMount=candidate; break; }
+                        if (activeMount==null && (!named || config.mountName.equalsIgnoreCase(candidate.itemName))) {
+                            activeMount=candidate;
+                        }
                     }
                 }
+                if (activeMount==null) {
+                    for (int i=0;i<Item.VecInvetoryPlayer.size();i++) {
+                        Item candidate=(Item)Item.VecInvetoryPlayer.elementAt(i);
+                        if (isMountItem(candidate) && (candidate.ItemCatagory!=4 || candidate.numPotion>0)) {
+                            activeMount=candidate; break;
+                        }
+                    }
+                }
+                config.mountItem=activeMount!=null ? activeMount.Id : -1;
+                if (activeMount!=null && !named) config.mountName=activeMount.itemName;
             }
             boolean suppressMount = live.active() && (
                     live.engine.state == TradeEngine.REPLACE
@@ -609,10 +661,36 @@ public final class ClientMod {
         mVector commands=new mVector(); if (command!=null) commands.addElement(command); serverDialog(source,text,commands);
     }
     private static TabScreenNew previousShop;
+    // The full-screen animal inventory freezes GameScreen.update (no potions,
+    // no movement). Track it so auto can always get back to the game.
+    private static boolean animalShopPending, animalShopManual;
+    private static TabScreenNew animalShopScreen;
+    private static boolean autoOwnsGame() {
+        return live!=null && (live.active() || resumePending);
+    }
+    private static boolean playerDead() {
+        return GameScreen.player!=null && (GameScreen.player.hp<=0 || GameScreen.player.Action==4);
+    }
+    private static void dismissBlockingScreens() {
+        if (!autoOwnsGame() || GameCanvas.game==null) return;
+        Object current=GameCanvas.currentScreen;
+        if (current==null || current==GameCanvas.game) return;
+        boolean manualAnimal=live!=null && live.manualCargoView();
+        boolean animal=current==animalShopScreen && !manualAnimal;
+        boolean deadShop=playerDead() && current instanceof TabScreenNew;
+        boolean rogueNpcShop=current==GameCanvas.shopNpc && live!=null && live.active()
+                && !live.isBuying() && !manualAnimal;
+        if (!animal && !deadShop && !rogueNpcShop) return;
+        GameCanvas.game.Show();
+        if (GameCanvas.shopNpc==current) GameCanvas.shopNpc=null;
+        if (current==animalShopScreen) animalShopScreen=null;
+    }
     public static void serverNamedShop(mVector items,int id,int type,String title) {
         lastNetworkActivity=System.currentTimeMillis();
         init();
+        if (id==13 && type==11) animalShopPending=true;
         if (live.cargoShop(items,id,type,title)) { previousShop=GameCanvas.shopNpc; return; }
+        if (id==13 && type==11) { previousShop=GameCanvas.shopNpc; return; }
         serverShop(items,id,type);
     }
     public static void serverShop(mVector items,int id,int type) {
@@ -623,7 +701,13 @@ public final class ClientMod {
         if (live==null || !live.hasHiddenShop()) GameCanvas.end_Dialog();
     }
     public static boolean hideTradeShop() {
-        return live!=null && live.active() && live.hasHiddenShop();
+        if (live==null) return false;
+        if (live.active() && live.hasHiddenShop()) return true;
+        if (!autoOwnsGame()) return false;
+        if (animalShopPending) return !live.manualCargoView();
+        Object current=GameCanvas.currentScreen;
+        if (current!=null && current==animalShopScreen && !animalShopManual) return true;
+        return playerDead() && current instanceof TabScreenNew;
     }
     public static void paintTradeFallback(mGraphics g) {
         if (GameCanvas.game!=null) GameCanvas.game.paint(g);
@@ -637,7 +721,16 @@ public final class ClientMod {
     }
     public static void finishTradeShop() {
         lastNetworkActivity=System.currentTimeMillis();
-        if (live!=null && live.takeHiddenShop()) { GameCanvas.shopNpc=previousShop; previousShop=null; }
+        if (animalShopPending) {
+            animalShopPending=false;
+            animalShopScreen=GameCanvas.shopNpc;
+            animalShopManual=live!=null && live.manualCargoView();
+        }
+        if (live!=null && live.takeHiddenShop()) {
+            GameCanvas.shopNpc=previousShop;
+            previousShop=null;
+        }
+        dismissBlockingScreens();
     }
     public static void serverText(String text) {
         lastNetworkActivity=System.currentTimeMillis(); init(); live.serverText(text); record("SERVER "+text); }
@@ -672,8 +765,13 @@ public final class ClientMod {
             line(g,autotrade.ProxyConnection.hud(),y); y+=11;
             if (autotrade.ProxyConnection.enabled()) { line(g,"SOCKS5: "+System.getProperty("phuc.proxy.host")+":"+System.getProperty("phuc.proxy.port"),y); y+=11; }
             line(g,status,y); y+=11;
-            line(g,TradeConfig.ANIMALS[config.animal]+" | "+TradeConfig.GEMS[config.gem]+" | Bãi: "+TradeConfig.MARKETS[config.market],y); y+=11;
-            line(g,"HP thú: "+(animal==null ? "--" : animal.hp+"/"+animal.maxHp)+" | Hàng: "+(live.view.cargo<0 ? "--" : ""+live.view.cargo)+"/"+TradeConfig.MAX_CARGO[config.animal],y); y+=11;
+            String gemText = TradeConfig.GEMS[config.gem];
+            if (live.active() && (live.isBuying() || live.engine.state==TradeEngine.SUMMON)
+                    && live.engine.gem>=0 && live.engine.gem<TradeConfig.GEMS.length && live.engine.gem!=config.gem) {
+                gemText += "->" + TradeConfig.GEMS[live.engine.gem];
+            }
+            line(g,TradeConfig.ANIMALS[config.animal]+" | "+gemText+" | Bãi: "+TradeConfig.MARKETS[config.market],y); y+=11;
+            line(g,"HP thú: "+(animal==null ? "--" : animal.hp+"/"+animal.maxHp)+" | Hàng: "+(live.view.cargo<0 ? "--" : ""+live.view.cargo)+"/"+live.expectedMaxCargo(),y); y+=11;
             if (GameScreen.pet!=null) { line(g,"Pet: "+GameScreen.pet.name+" ("+GameScreen.pet.hp+"/"+GameScreen.pet.maxHp+")",y); y+=11; }
             line(g,"HS: "+(config.reviveMinMs==0?"Ngay":config.reviveMinMs/1000+"–"+config.reviveMaxMs/1000+"s")+" | Đổi HP<"+TradeConfig.HP[config.hpIndex]+"%",y); y+=11;
             if (live.engine.state==TradeEngine.STOCK || live.isBuying()) {

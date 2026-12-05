@@ -26,7 +26,7 @@ public final class TradeEngine {
     public static final class View {
         public boolean connected=true, dead, animal, atSeller, animalMissing, hasReviveItem;
         public int market=-1, cargo=-1, hp, maxHp, distance;
-        public boolean full, gemDrops, inRecoveryMap;
+        public boolean full, gemDrops, inRecoveryMap, portalCrossingGrace;
         public long cargoRevision;
     }
     private final Port port;
@@ -34,7 +34,7 @@ public final class TradeEngine {
     private final java.util.Random random = new java.util.Random();
     public int state=STOP, market, gem;
     public String status="Đã tắt";
-    private int selectedGem, emptyMask, request, pauseState, recoverState, replaceState, previousCargo, buyAttempts;
+    private int selectedGem, emptyMask, depletedGemsMask, request, pauseState, recoverState, replaceState, previousCargo, buyAttempts;
     private long pickupUntil, due, deadline, stockAt, lastNotice, deathAt, buyRevision, pausedAt, recoverMapArrival;
     private long replaceCooldown;
     private TradeStock stock;
@@ -56,12 +56,12 @@ public final class TradeEngine {
         summonRetryPending=false; summonRejections=0;
         recoverState=0; replaceState=0; buyAttempts=0; replaceCooldown=0; pickupUntil=0; recoverMapArrival=0;
         if (!port.ready()) { status="Chưa xác minh giao thức máy chủ"; return false; }
-        market=config.market; gem=config.gem; selectedGem=config.gem; emptyMask=0; stock=null;
+        market=config.market; gem=config.gem; selectedGem=config.gem; emptyMask=0; depletedGemsMask=0; stock=null;
         returnToMarketAfterRecall=false; state=TO_MARKET; due=now; deadline=0; deathAt=0; deathSent=false;
         awaitingStock=false; disconnected=false; waitAtFirstMarket=false; saleAttempts=0; spotReviveAttempts=0; sellerArriveAt=0; status="Đến bãi mua"; return true;
     }
     public void resumeRecovery(long now) {
-        market=config.market; gem=config.gem; selectedGem=config.gem; emptyMask=0; stock=null;
+        market=config.market; gem=config.gem; selectedGem=config.gem; emptyMask=0; depletedGemsMask=0; stock=null;
         returnToMarketAfterRecall=false; recoverState=TO_SELL; state=RECOVER;
         deadline=now+180000; recoverMapArrival=0; due=now; deathAt=0; deathSent=false;
         awaitingStock=false; disconnected=false; waitAtFirstMarket=false; saleAttempts=0; sellerArriveAt=0;
@@ -70,7 +70,7 @@ public final class TradeEngine {
     /** Resume only a purchase session paused on the same animal and buying map. */
     public void resumePurchases(View view,long now) {
         if (state!=TO_MARKET || !view.animal || view.market!=market || view.full) return;
-        state=STOCK; buyAttempts=0; due=now;
+        depletedGemsMask=0; state=STOCK; buyAttempts=0; due=now;
         requestStock(now);
     }
     public void resumeEscort(long now) {
@@ -116,7 +116,7 @@ public final class TradeEngine {
         // has been found within the recovery budget.
         port.stopMovement(); port.resetLostTrip();
         view.cargo=0; view.full=false; view.animalMissing=false;
-        state=TO_MARKET; stock=null; awaitingStock=false; emptyMask=0; due=now+1000;
+        state=TO_MARKET; stock=null; awaitingStock=false; emptyMask=0; depletedGemsMask=0; due=now+1000;
         recoverState=0; recoverMapArrival=0; escortAbsentAt=-1;
         waitAtFirstMarket=false; buyAttempts=0; saleAttempts=0;
         status="Hết thời gian tìm thú; về bãi mua chuyến mới";
@@ -135,25 +135,33 @@ public final class TradeEngine {
     public void onStock(int sourceMarket, int requestId, String text, long now) {
         if (!awaitingStock || sourceMarket!=market || requestId!=request) return;
         TradeStock parsed=TradeStock.parse(text);
+        for (int i=0;i<3;i++) {
+            if ((depletedGemsMask & (1<<i)) != 0) parsed.count[i] = 0;
+        }
+        if (parsed.exclusiveList && parsed.choose(config.gem)<0) {
+            for (int i=0;i<3;i++) if (parsed.count[i]<0) parsed.count[i] = 0;
+        }
         if (parsed.choose(config.gem)<0 && !parsed.exhausted(config.gem)) return;
         stock=parsed; selectedGem=config.gem; stockAt=now; awaitingStock=false;
     }
     /** Call after a sale acknowledgement or confirmed animal removal at the seller. */
     public void onSaleConfirmed(boolean completed, long now) {
         if (state!=WAIT_SALE || !completed) return;
-        saleAttempts=0;
+        saleAttempts=0; depletedGemsMask=0;
         if (waitAtFirstMarket) { nextMarket(now); return; }
         state=TO_MARKET; due=now; stock=null; emptyMask=0; status="Đã bán; quay lại bãi mua";
     }
     public void onOutOfStock(View view, long now) {
         if (state!=BUY && state!=WAIT_BUY) return;
-        // A depleted gem does not prove that the other two gems are exhausted.
+        // Mark this gem depleted at the current market so fallback moves cleanly
+        // forward (Kim Cương -> Rubi -> Saphia) until the animal is full.
+        if (gem>=0 && gem<3) depletedGemsMask |= (1<<gem);
         state=STOCK; buyAttempts=0; due=now;
         requestStock(now);
     }
     public void onAllGemsDepleted(View view,long now) {
         if (state!=BUY && state!=WAIT_BUY && state!=STOCK) return;
-        emptyMask|=1<<market;
+        emptyMask|=1<<market; depletedGemsMask=0;
         if (market==2 || emptyMask==7) waitAtFirstMarket=true;
         stock=null; awaitingStock=false; buyAttempts=0;
         if (view.animal && view.cargo==0) { state=RECALL; returnToMarketAfterRecall=false; }
@@ -179,7 +187,22 @@ public final class TradeEngine {
             state=TO_MARKET; due=now; status="Không thấy thú; về bãi mua kiểm tra chuyến mới";
         }
     }
+    private boolean finishingActiveTrip(View view) {
+        if (state==TO_SELL || state==SELL || state==WAIT_SALE
+                || state==REPLACE || state==WAIT_REPLACE || state==WAIT_NEW
+                || state==RECALL || state==WAIT_RECALL) {
+            return true;
+        }
+        if (state==RECOVER) {
+            return recoverState==TO_SELL || recoverState==WAIT_NEW || view.cargo>0 || port.hasLostTrip();
+        }
+        if (state==RESYNC) {
+            return view.animal && (retryState==TO_SELL || retryState==RECALL || view.cargo>0 || view.full);
+        }
+        return false;
+    }
     private void nextMarket(long now) {
+        depletedGemsMask=0;
         if (waitAtFirstMarket) {
             boolean alreadyHere=market==0;
             market=0; stock=null; awaitingStock=false;
@@ -224,11 +247,21 @@ public final class TradeEngine {
             if (view.full || view.market!=market && view.cargo!=0) { state=TO_SELL; due=now; }
         }
         if (state==PAUSED && !TradeConfig.tradingClosed(now)) {
-            state=pauseState;
-            if (deadline>0) deadline+=now-pausedAt;
-            if (recoverMapArrival>0) recoverMapArrival+=now-pausedAt;
             escortAbsentAt=-1; stock=null; awaitingStock=false; due=now;
-            if (state==STOCK) deadline=0;
+            emptyMask=0; depletedGemsMask=0; waitAtFirstMarket=false; buyAttempts=0;
+            market=config.market; gem=config.gem; selectedGem=config.gem;
+            if (pauseState==RECOVER && port.hasLostTrip()) {
+                state=RECOVER;
+                if (deadline>0) deadline+=now-pausedAt;
+                if (recoverMapArrival>0) recoverMapArrival+=now-pausedAt;
+            } else if (view.animal && (view.full || (view.market!=market && view.cargo>0))) {
+                state=TO_SELL; deadline=0;
+            } else if (view.market==market) {
+                state=STOCK; requestStock(now);
+                status="16h mở buôn; kiểm tra tồn kho và mua ngay";
+            } else {
+                state=TO_MARKET; deadline=0;
+            }
         }
         if (view.dead) {
             if (state==REPLACE || state==WAIT_REPLACE) {
@@ -267,11 +300,34 @@ public final class TradeEngine {
             due=now;
         }
         deathAt=0; deathSent=false; spotReviveAttempts=0;
-        // Trading hours restrict transactions, not resurrection.
+        // Trading hours restrict starting new trips/purchases, not resurrection
+        // or finishing an already-active escort/sale trip.
         if (TradeConfig.tradingClosed(now)) {
-            if (state!=PAUSED) { pauseState=state; state=PAUSED; pausedAt=now; port.stopMovement(); }
-            if (lastNotice==0 || now-lastNotice>=60000) { lastNotice=now; port.notifyUser("Tạm dừng buôn 10h–16h (UTC+7)"); }
-            status="Chờ hết giờ cấm buôn"; return;
+            if (view.animal && (view.cargo>0 || view.full)
+                    && (state==TO_MARKET || state==STOCK || state==BUY || state==WAIT_BUY)) {
+                state=TO_SELL; stock=null; awaitingStock=false; buyAttempts=0; due=now;
+            }
+            if (!finishingActiveTrip(view)) {
+                boolean staging = TradeConfig.preOpenStaging(now);
+                if (state!=PAUSED) {
+                    pauseState=state; state=PAUSED; pausedAt=now;
+                    if (!staging) port.stopMovement();
+                }
+                if (staging) {
+                    market=config.market; gem=config.gem; selectedGem=config.gem;
+                    int mIdx = (market>=0 && market<TradeConfig.MARKETS.length) ? market : 0;
+                    long leftSec = Math.max(1L, (TradeConfig.millisUntilOpen(now) + 999L) / 1000L);
+                    if (view.market != market) {
+                        if (now >= due) { port.goMarket(market); due = now + 100; }
+                        status = "Sắp 16h (" + leftSec + "s); chạy ra " + TradeConfig.MARKETS[mIdx];
+                    } else {
+                        status = "Đợi 16h mua ngay tại " + TradeConfig.MARKETS[mIdx] + " (" + leftSec + "s)";
+                    }
+                    return;
+                }
+                if (lastNotice==0 || now-lastNotice>=60000) { lastNotice=now; port.notifyUser("Tạm dừng buôn 10h–16h (UTC+7)"); }
+                status="Chờ hết giờ cấm buôn"; return;
+            }
         }
         // Escort must recover even if the adapter lost its previous-animal flag.
         // Allow a short map-loading gap, but never wait indefinitely in goSeller.
@@ -279,7 +335,8 @@ public final class TradeEngine {
             port.stopMovement();
             if (escortAbsentAt<0) escortAbsentAt=now;
         } else escortAbsentAt=-1;
-        boolean escortMissing=escortAbsentAt>=0 && now-escortAbsentAt>=2000;
+        long escortGraceMs = view.portalCrossingGrace ? 4500L : 2000L;
+        boolean escortMissing=escortAbsentAt>=0 && now-escortAbsentAt>=escortGraceMs;
         if ((view.animalMissing || escortMissing) && state!=RECOVER && state!=SUMMON && state!=WAIT_NEW && state!=WAIT_RECALL && state!=WAIT_REPLACE && state!=WAIT_SALE) {
             recoverState=state;
             if (state==SELL) recoverState=TO_SELL;
@@ -288,6 +345,7 @@ public final class TradeEngine {
         }
         if (state==RECOVER) {
             if (view.animal) {
+                port.stopMovement();
                 state=recoverState; due=now;
                 if (state==WAIT_NEW) { deadline=now+40000; pickupUntil=now+4000; }
             }
@@ -346,7 +404,7 @@ public final class TradeEngine {
         if (view.animal && view.full && (state==STOCK || state==BUY || state==WAIT_BUY || state==SUMMON)) {
             state=TO_SELL; stock=null; awaitingStock=false; buyAttempts=0;
         }
-        due=now+((state==BUY || state==WAIT_BUY)?100:150);
+        due=now+((state==BUY || state==WAIT_BUY || state==STOCK || state==SUMMON)?80:100);
         switch (state) {
             case TO_MARKET:
                 int mIdx = (market>=0 && market<TradeConfig.MARKETS.length) ? market : 0;
@@ -379,6 +437,7 @@ public final class TradeEngine {
                 break;
             case BUY:
                 if (!view.full && selectedGem!=config.gem) {
+                    depletedGemsMask=0;
                     state=STOCK; requestStock(now); break;
                 }
                 status="Mua "+TradeConfig.GEMS[gem];
@@ -388,7 +447,17 @@ public final class TradeEngine {
                 break;
             case WAIT_BUY:
                 if (view.full) { state=TO_SELL; buyAttempts=0; due=now; }
-                else if (view.cargoRevision>buyRevision && view.cargo>previousCargo) { state=BUY; buyAttempts=0; due=now; }
+                else if (view.cargoRevision>buyRevision && view.cargo>previousCargo) {
+                    int added = previousCargo>=0 ? Math.max(1, view.cargo-previousCargo) : 1;
+                    buyAttempts=0; due=now;
+                    if (stock!=null && gem>=0 && gem<3 && stock.count[gem]>0) {
+                        stock.count[gem] = Math.max(0, stock.count[gem] - added);
+                        if (stock.count[gem]==0 && !view.full) {
+                            state=STOCK; requestStock(now); break;
+                        }
+                    }
+                    state=BUY;
+                }
                 else if (now>=deadline) {
                     if (buyAttempts<2) {
                         buyAttempts++;
@@ -506,7 +575,7 @@ public final class TradeEngine {
                 break;
             case BACKOFF:
                 if (view.market!=0) port.goMarket(0);
-                else { emptyMask=0; state=STOCK; due=now+60000; awaitingStock=false; stock=null; }
+                else { emptyMask=0; depletedGemsMask=0; state=STOCK; due=now+60000; awaitingStock=false; stock=null; }
                 break;
         }
     }

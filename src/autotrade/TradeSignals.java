@@ -39,9 +39,15 @@ public final class TradeSignals {
         return false;
     }
 
+    public static boolean ambiguousCannotBuy(String text) {
+        if (text == null) return false;
+        String s = TradeStock.normalize(text);
+        return s.equals("khong the mua") || s.equals("khong the mua!") || s.equals("khong the mua.");
+    }
+
     public static boolean full(String text) {
         String s = TradeStock.normalize(text);
-        return s.equals("khong the mua") || s.equals("khong the mua!") || s.equals("khong the mua.") || contains(s, new String[]{
+        return ambiguousCannotBuy(text) || contains(s, new String[]{
             "cho da day", "cho day hang", "thu da day", "khong the mua them",
             "khong the cho them", "vuot qua suc cho", "day hang", "da day",
             "suc chua toi da", "day roi"
@@ -49,8 +55,28 @@ public final class TradeSignals {
     }
 
     public static boolean depleted(String text) {
+        if (text == null) return false;
         String s = TradeStock.normalize(text);
-        return contains(s, new String[]{"het hang", "het da quy", "khong con hang", "khong con da quy", "da het hang", "da het", "vat pham da het"}) && s.indexOf("chua het") < 0;
+        if (s.indexOf("chua het") >= 0) return false;
+        return contains(s, new String[]{
+            "het hang", "het da quy", "khong con hang", "khong con da quy",
+            "da het hang", "da het", "vat pham da het", "da ban het",
+            "het kim cuong", "het rubi", "het ruby", "het riuby", "het saphia", "het sapphire",
+            "khong con kim cuong", "khong con rubi", "khong con ruby", "khong con riuby",
+            "khong con saphia", "khong con sapphire", "khong con loai",
+            "so luong khong du", "khong du so luong", "khong du hang", "khong du da quy",
+            "trong kho khong"
+        });
+    }
+
+    public static boolean buyConfirmation(String text, int gem) {
+        if (text == null) return false;
+        if (full(text) || depleted(text) || tooFast(text) || animalNotFound(text) || destroysTrip(text)) return false;
+        String s = TradeStock.normalize(text);
+        if (contains(s, new String[]{
+            "khong the", "khong du", "khong con", "that bai", "chua du", "bi loi", "het thoi gian"
+        })) return false;
+        return gem(s, gem) || s.indexOf("mua") >= 0 || s.indexOf("da quy") >= 0 || s.indexOf("hang") >= 0;
     }
 
     public static boolean tooFast(String text) {

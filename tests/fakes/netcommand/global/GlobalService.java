@@ -13,4 +13,6 @@ public class GlobalService {
  public int getItemMapCalls;
  public void Get_Item_Map(short id, byte type){ getItemMapCalls++; }
  public void useMount(byte by){}
+ public int moveCalls, lastMoveX, lastMoveY;
+ public void player_move(short x, short y){ moveCalls++; lastMoveX=x; lastMoveY=y; }
 }

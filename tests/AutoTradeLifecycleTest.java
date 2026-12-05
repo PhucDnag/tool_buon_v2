@@ -411,6 +411,35 @@ public final class AutoTradeLifecycleTest {
         view.dead=false; engine.tick(view,closed+14000);
         check(engine.state==TradeEngine.PAUSED,"Revival during ban does not resume transactions");
 
+        // An active escort trip started at 9:59 UTC+7 must continue to completion
+        // past 10:00 UTC+7 and only pause once the sale finishes.
+        port=new Port(); engine=new TradeEngine(config,port); engine.start(closed-60000L);
+        TradeEngine.View activeTrip=new TradeEngine.View();
+        activeTrip.animal=true; activeTrip.cargo=6; activeTrip.full=true; activeTrip.hp=100; activeTrip.maxHp=100;
+        engine.state=TradeEngine.TO_SELL;
+        engine.tick(activeTrip,closed-1000L);
+        check(engine.state==TradeEngine.TO_SELL,"Escort active at 9:59:59 UTC+7");
+        engine.tick(activeTrip,closed+5000L);
+        check(engine.state==TradeEngine.TO_SELL,"Escort continues past 10:00 UTC+7 instead of pausing mid-trip");
+        activeTrip.atSeller=true;
+        engine.tick(activeTrip,closed+6000L);
+        engine.tick(activeTrip,closed+7000L);
+        check(engine.state==TradeEngine.WAIT_SALE,"Reaches Graham and sells during ban window to finish trip");
+        engine.onSaleConfirmed(true,closed+8000L);
+        activeTrip.animal=false; activeTrip.cargo=0; activeTrip.full=false; activeTrip.atSeller=false;
+        engine.tick(activeTrip,closed+9000L);
+        check(engine.state==TradeEngine.PAUSED,"Pauses after finishing the active trip during 10h-16h ban");
+        engine.tick(activeTrip,9*3600000L);
+        check(engine.state==TradeEngine.TO_MARKET,"Resumes trading at 16:00 UTC+7");
+
+        // Partial cargo still at the market at 10:00 UTC+7 delivers to Graham instead of buying more.
+        port=new Port(); engine=new TradeEngine(config,port); engine.start(closed-60000L);
+        TradeEngine.View partialAtMarket=new TradeEngine.View();
+        partialAtMarket.market=0; partialAtMarket.animal=true; partialAtMarket.cargo=3; partialAtMarket.hp=100; partialAtMarket.maxHp=100;
+        engine.state=TradeEngine.BUY;
+        engine.tick(partialAtMarket,closed+1000L);
+        check(engine.state==TradeEngine.TO_SELL,"Partial cargo at market at 10:00 UTC+7 heads to Graham to finish trip");
+
         port=new Port(); port.lost=true; engine=new TradeEngine(config,port); engine.start(0);
         view=new TradeEngine.View(); view.market=0; view.animal=true; view.cargo=2; view.hp=100; view.maxHp=100;
         engine.state=TradeEngine.WAIT_BUY; view.dead=true; engine.tick(view,1000); engine.tick(view,13000);
@@ -513,6 +542,47 @@ public final class AutoTradeLifecycleTest {
         live.toggle(3000); live.toggle(4000); live.tick(null,25000);
         check(live.engine.state==TradeEngine.RECOVER && live.hasLostTrip() && live.earnings.failedTrips==0,
             "Toggle resume timeout searches saved animal instead of abandoning it");
+
+        // Pre-16:00 staging: run to market at 15:55 UTC+7, stand beside Dylan without buying, and buy immediately at 16:00:00
+        {
+            long openAt = 9L * 3600000L; // 16:00:00 UTC+7
+            TradeConfig preCfg = new TradeConfig(); preCfg.market = 1; preCfg.gem = 0; preCfg.animal = 2;
+            LiveTrade stageLive = live(preCfg, "Làng Sói Trắng");
+            GameCanvas.loadmap.idMap = 1;
+            Model.Point exitToCanhDong = new Model.Point(); exitToCanhDong.name = "Cánh Đồng Sói"; exitToCanhDong.x = 240; exitToCanhDong.y = 48;
+            LoadMap.vecPointChange.addElement(exitToCanhDong);
+            stageLive.navigation.observe(openAt - 10L * 60000L);
+            // At 15:50 UTC+7 (10m before 16:00): stays paused without moving
+            stageLive.tick(null, openAt - 9L * 60000L);
+            check(stageLive.engine.state == TradeEngine.PAUSED && GameScreen.player.posTransRoad == null,
+                "At 15:51 UTC+7 auto remains paused in village without moving early");
+            // At 15:56 UTC+7 (4m before 16:00): automatically starts traveling toward Cửa Biển
+            stageLive.tick(null, openAt - 4L * 60000L);
+            check(stageLive.engine.state == TradeEngine.PAUSED && GameScreen.player.posTransRoad != null,
+                "At 15:56 UTC+7 auto proactively travels toward buying market while keeping trading paused");
+            // Arrive at Cửa Biển at 15:58 UTC+7: walks beside Dylan, does NOT query/summon/buy before 16:00
+            GameCanvas.loadmap.idMap = 19; GameCanvas.loadmap.nameMap = "Cửa Biển";
+            LoadMap.vecPointChange.removeAllElements();
+            MainObject dylan = animal("Dylan"); dylan.ID = 5; dylan.typeObject = 2; dylan.x = 320; dylan.y = 200;
+            GameScreen.Vecplayers.addElement(dylan);
+            GameScreen.player.x = 120; GameScreen.player.y = 200; GameScreen.player.posTransRoad = null;
+            int preQueries = net.queryCalls, prePotions = net.potionCalls, preBuys = net.buyCalls;
+            stageLive.tick(null, openAt - 2L * 60000L);
+            stageLive.tick(null, openAt - 2L * 60000L + 1000L);
+            check(stageLive.engine.state == TradeEngine.PAUSED && GameScreen.player.posTransRoad != null,
+                "Once inside buying market before 16h, walks right next to NPC Dylan");
+            check(net.queryCalls == preQueries && net.potionCalls == prePotions && net.buyCalls == preBuys,
+                "Zero trade packets sent before 16:00:00 UTC+7");
+            // Player is now standing right beside Dylan at 15:59:59 -> at 16:00:00 queries stock immediately!
+            GameScreen.player.x = 300; GameScreen.player.y = 200;
+            stageLive.tick(null, openAt - 1000L);
+            check(GameScreen.player.posTransRoad == null && net.queryCalls == preQueries,
+                "Stands still beside Dylan at 15:59:59 waiting for 16:00:00");
+            stageLive.tick(null, openAt);
+            check(stageLive.engine.state == TradeEngine.STOCK && net.queryCalls == preQueries + 1,
+                "At exact 16:00:00 UTC+7 immediately queries Dylan stock without travel delay");
+        }
+
         System.out.println("PASS automatic trade lifecycle: "+checks+" assertions");
     }
 }

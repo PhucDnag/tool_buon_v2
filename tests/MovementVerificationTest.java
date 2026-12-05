@@ -235,6 +235,60 @@ public final class MovementVerificationTest {
         assertCondition(live2.navigation.status.indexOf("Bò không") >= 0, "Status must indicate beast did not follow");
         System.out.println("  [+] Full cargo correctly leads beast, turns back on distance loss or stationary cow, and paces smoothly");
 
+        // 8. Rừng Chết -> Hang Sói Quỷ diagonal border obstacle regression (from live screenshot/log)
+        int rcW = 40, rcH = 42;
+        int[] rcTiles = new int[rcW * rcH];
+        // Portal at (720, 996) -> tile (30, 41) blocked; (29, 40) blocked; (30, 40) walkable; (29, 41) walkable
+        rcTiles[41 * rcW + 30] = 1;
+        rcTiles[40 * rcW + 29] = 1;
+        rcTiles[39 * rcW + 30] = 1;
+        GameCanvas.loadmap.idMap = 25;
+        GameCanvas.loadmap.nameMap = "Rừng Chết";
+        GameCanvas.loadmap.mapW = rcW;
+        GameCanvas.loadmap.mapH = rcH;
+        GameCanvas.loadmap.mapType = rcTiles;
+        LoadMap.vecPointChange.removeAllElements();
+        Point pHangSoi = new Point(); pHangSoi.name = "Hang Sói Quỷ"; pHangSoi.x = 720; pHangSoi.y = 996;
+        Point pTpKhoBau = new Point(); pTpKhoBau.name = "Thành Phố Kho Báu"; pTpKhoBau.x = 648; pTpKhoBau.y = 48;
+        LoadMap.vecPointChange.addElement(pHangSoi);
+        LoadMap.vecPointChange.addElement(pTpKhoBau);
+        Navigator rcNav = new Navigator(new MapGraph());
+        GameScreen.player.x = 732; GameScreen.player.y = 789;
+        GameScreen.player.posTransRoad = null;
+        rcNav.observe(30000);
+        rcNav.go("Thung Lũng Kỳ Bí", -1, null, 31000);
+        // Must pick tile (29, 41) entry pixel (718, 996) (2px from portal) instead of stalling at (30, 40) center (732, 972)
+        assertCondition(GameScreen.player.posTransRoad != null, "Rừng Chết -> Hang Sói Quỷ must find path");
+        assertCondition(GameScreen.player.xStopMove == 718 && GameScreen.player.yStopMove == 996,
+            "Must target closest walkable edge pixel (718, 996) in tile (29,41), got (" + GameScreen.player.xStopMove + ", " + GameScreen.player.yStopMove + ")");
+
+        // Also verify portal crossing beast transfer grace (3.2s) prevents false RECOVER bounce-back
+        MainObject rcBeast = new MainObject(); rcBeast.ID = 9032; rcBeast.typeObject = 1; rcBeast.x = 716; rcBeast.y = 976;
+        TradeConfig rcCfg = new TradeConfig(); rcCfg.market = 1; rcCfg.animal = 0;
+        LiveTrade rcLive = new LiveTrade(rcCfg, new MapGraph());
+        rcLive.toggle(40000);
+        rcLive.view.cargo = 6; rcLive.view.full = true; rcLive.engine.state = TradeEngine.TO_SELL;
+        GameScreen.player.x = 718; GameScreen.player.y = 996;
+        rcLive.tick(rcBeast, 40000);
+        rcLive.tick(rcBeast, 41000); // actively entering Hang Sói Quỷ portal
+        // Transition to Hang Sói Quỷ (#18); beast takes 3.2s to spawn on new map
+        GameCanvas.loadmap.idMap = 18;
+        GameCanvas.loadmap.nameMap = "Hang Sói Quỷ";
+        LoadMap.vecPointChange.removeAllElements();
+        Point pBackRungChet = new Point(); pBackRungChet.name = "Rừng Chết"; pBackRungChet.x = 456; pBackRungChet.y = 48;
+        Point pCanhDongSoi = new Point(); pCanhDongSoi.name = "Cánh Đồng Sói"; pCanhDongSoi.x = 488; pCanhDongSoi.y = 652;
+        LoadMap.vecPointChange.addElement(pBackRungChet);
+        LoadMap.vecPointChange.addElement(pCanhDongSoi);
+        GameScreen.player.x = 456; GameScreen.player.y = 48;
+        rcLive.tick(null, 41500);
+        rcLive.tick(null, 44200); // +2.7s after crossing portal: must STILL wait, NOT bounce back in RECOVER!
+        assertCondition(rcLive.engine.state == TradeEngine.TO_SELL,
+            "Portal crossing must allow 4.5s beast transfer grace without bouncing back to previous map");
+        rcBeast.x = 456; rcBeast.y = 48;
+        rcLive.tick(rcBeast, 44700); // +3.2s: beast arrives cleanly
+        assertCondition(rcLive.engine.state == TradeEngine.TO_SELL, "Continues TO_SELL smoothly once beast spawns");
+        System.out.println("  [+] Rừng Chết -> Hang Sói Quỷ & Nghĩa Địa Cát -> Hố Tử Thần portal precision + beast transfer grace verified");
+
         System.out.println("\nALL MOVEMENT & AUTO BUON VERIFICATION TESTS PASSED!");
     }
 }

@@ -100,7 +100,7 @@ Sử dụng script `Start-Trade.ps1` để tự động mở MicroEmulator và t
 - Thuật toán tìm đường tránh vật cản 4 hướng (Cardinal BFS) qua ma trận collision map của máy chủ.
 
 ### C. Khung giờ & An toàn
-- Tự động tạm dừng hoạt động trong khung giờ buôn bang hội: **10h00 – 16h00 (UTC+7)**, tự động tiếp tục khi hết giờ cấm.
+- Tự động tạm dừng mua mới trong khung giờ buôn bang hội: **10h00 – 16h00 (UTC+7)**. Từ **15h55 (trước 16h 5 phút)**, nhân vật tự động chạy trước ra bãi mua và đứng sẵn cạnh NPC thương nhân, đợi đúng **16h00** kiểm tra kho và mua hàng ngay lập tức.
 - Hồi sinh sau thời gian chờ đã cài đặt (mặc định 9–11 giây): có vật phẩm thì thử tại chỗ tối đa 2 lần, cách nhau 4 giây; hết vật phẩm hoặc không hồi sinh được thì về làng. Hồi sinh vẫn hoạt động trong giờ cấm buôn. Sau đó tool tìm lại thú hoặc kiểm tra lại giao dịch bị gián đoạn.
 - Cần có vật phẩm thú buôn, tiền mua hàng và kết nối máy chủ hoạt động. Khi chưa có phản hồi túi hàng hoặc chưa có tuyến map được xác minh, tool báo trạng thái chờ thay vì tự đoán. Các kiểm thử mô phỏng không thay thế kiểm chứng trên server thật.
 

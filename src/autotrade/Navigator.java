@@ -7,6 +7,7 @@ import Main.GameCanvas;
 import Thread_More.LoadMap;
 import Model.Point;
 import Model.CRes;
+import netcommand.global.GlobalService;
 import java.io.*;
 
 public final class Navigator {
@@ -22,8 +23,9 @@ public final class Navigator {
     private long progressAt;
     private int progressX, progressY;
     private int destX = -1, destY = -1;
-    private int portalX=-1, portalY=-1, retryX, retryY, portalAttempt;
-    private long portalNearAt, retreatUntil;
+    private int portalX=-1, portalY=-1, retryX, retryY, portalAttempt, portalApproachRank;
+    private long portalNearAt, retreatUntil, crossedPortalAt, lastPortalSyncAt;
+    private int lastPortalSyncX = -1, lastPortalSyncY = -1;
     private long walkStartAt, lastMovedAt;
     private int lastPlayerX = -1, lastPlayerY = -1;
     private long stalledAt=-1, beastProgressAt=-1, unstickUntil;
@@ -74,8 +76,10 @@ public final class Navigator {
             lastBeastX = -1;
             lastBeastY = -1;
             lastBeastMovedAt = 0;
-            portalX=-1; portalNearAt=0; retreatUntil=0; portalAttempt=0;
-            transitionUntil = now + 1500;
+            crossedPortalAt = (portalX >= 0) ? now : 0;
+            portalX=-1; portalNearAt=0; retreatUntil=0; portalAttempt=0; portalApproachRank=0;
+            lastPortalSyncAt=0; lastPortalSyncX=-1; lastPortalSyncY=-1;
+            transitionUntil = now + 650;
             progressAt = now;
             portalNames = null;
             graph.observed(current, mapId);
@@ -121,7 +125,8 @@ public final class Navigator {
     public void resetJourney() {
         resetStallWatch();
         reunionAt=0; reunionDetourUntil=0; reunionBeast=-1;
-        portalX=-1; portalNearAt=0; retreatUntil=0; portalAttempt=0;
+        portalX=-1; portalNearAt=0; retreatUntil=0; portalAttempt=0; portalApproachRank=0;
+        lastPortalSyncAt=0; lastPortalSyncX=-1; lastPortalSyncY=-1;
         routeGoal = null;
         graph.clearBlocks();
         destination = null;
@@ -225,22 +230,44 @@ public final class Navigator {
         return false;
     }
 
+    public boolean crossedPortalRecently(long now) {
+        return crossedPortalAt > 0 && now >= crossedPortalAt && now - crossedPortalAt <= 5000;
+    }
+
     private void walkPortal(int x,int y,MainObject beast,long now) {
         Player p=GameScreen.player;
-        if (portalX!=x || portalY!=y) { portalX=x; portalY=y; portalNearAt=0; retreatUntil=0; portalAttempt=0; }
+        if (p == null) return;
+        if (portalX!=x || portalY!=y) {
+            portalX=x; portalY=y; portalNearAt=0; retreatUntil=0; portalAttempt=0; portalApproachRank=0;
+            lastPortalSyncAt=0; lastPortalSyncX=-1; lastPortalSyncY=-1;
+        }
         if (retreatUntil>0) {
             if (now<retreatUntil && MainObject.getDistance(p.x,p.y,retryX,retryY)>12) {
                 status="Lùi khỏi cổng để thử qua lại"; walk(retryX,retryY,0,beast,now); return;
             }
             retreatUntil=0; portalNearAt=now; stop();
         }
-        if (MainObject.getDistance(p.x,p.y,x,y)<=72) {
+        int tile=LoadMap.wTile, w=GameCanvas.loadmap.mapW, h=GameCanvas.loadmap.mapH;
+        int[] resolved = GridPath.findPortalTarget(GameCanvas.loadmap.mapType, w, h,
+                p.x / tile, p.y / tile, x, y, tile, portalApproachRank);
+        int entryX = resolved != null ? resolved[2] : x;
+        int entryY = resolved != null ? resolved[3] : y;
+        boolean beastReady = beast == null || MainObject.getDistance(p.x, p.y, beast.x, beast.y) <= 45;
+        int distEntry = MainObject.getDistance(p.x, p.y, entryX, entryY);
+        if (distEntry <= 6 && beastReady) {
+            if (p.x != lastPortalSyncX || p.y != lastPortalSyncY || now - lastPortalSyncAt >= 600) {
+                lastPortalSyncX = p.x; lastPortalSyncY = p.y; lastPortalSyncAt = now;
+                GlobalService.gI().player_move((short) p.x, (short) p.y);
+            }
+        }
+        if ((distEntry <= 48 || MainObject.getDistance(p.x,p.y,x,y) <= 72) && beastReady) {
             if (portalNearAt==0) portalNearAt=now;
             if (now-portalNearAt>=3500) {
-                int tile=LoadMap.wTile, w=GameCanvas.loadmap.mapW, h=GameCanvas.loadmap.mapH;
+                portalApproachRank++;
+                int baseTileX = entryX / tile, baseTileY = entryY / tile;
                 int[] dx={-2,2,0,0,-2,2,-2,2}, dy={0,0,-2,2,-2,-2,2,2};
                 for (int k=0;k<8;k++) {
-                    int d=(portalAttempt+k)%8, tx=x/tile+dx[d], ty=y/tile+dy[d];
+                    int d=(portalAttempt+k)%8, tx=baseTileX+dx[d], ty=baseTileY+dy[d];
                     if(tx<0 || ty<0 || tx>=w || ty>=h) continue;
                     int idx = ty*w+tx;
                     if(GameCanvas.loadmap.mapType==null || idx<0 || idx>=GameCanvas.loadmap.mapType.length) continue;
@@ -249,13 +276,13 @@ public final class Navigator {
                     int[] path=GridPath.find(GameCanvas.loadmap.mapType,w,h,p.x/tile,p.y/tile,tx,ty,0);
                     if(path==null || path.length==0) continue;
                     retryX=tx*tile+tile/2; retryY=ty*tile+tile/2;
-                    portalAttempt=d+1; retreatUntil=now+4000; stop();
+                    portalAttempt=d+1; retreatUntil=now+3500; stop();
                     status="Kẹt cổng; lùi rồi đi vào lại"; walk(retryX,retryY,0,beast,now); return;
                 }
                 portalNearAt=now;
             }
         } else portalNearAt=0;
-        walk(x,y,0,beast,now);
+        walkInternalWithPrecision(entryX, entryY, 0, beast, now, true);
     }
 
     /** Reunion uses pixel distance, not a one-tile BFS radius (which can stop 47px away). */
@@ -302,11 +329,16 @@ public final class Navigator {
     }
 
     public boolean walk(int x, int y, int radius, MainObject beast, long now) {
+        return walkInternalWithPrecision(x, y, radius, beast, now, false);
+    }
+
+    private boolean walkInternalWithPrecision(int x, int y, int radius, MainObject beast, long now, boolean exactPixel) {
         Player p=GameScreen.player;
         if (p==null || p.hp<=0 || now<transitionUntil) return false;
-        if (MainObject.getDistance(p.x,p.y,x,y)<=Math.max(16,radius*LoadMap.wTile)) {
+        int arriveDist = exactPixel ? 4 : Math.max(16, radius * LoadMap.wTile);
+        if (MainObject.getDistance(p.x,p.y,x,y)<=arriveDist) {
             resetStallWatch();
-            return walkInternal(x,y,radius,beast,now);
+            return walkCore(x,y,radius,beast,now,exactPixel);
         }
         // Observe actual coordinates, even when the client discards posTransRoad.
         // Issuing a new path is not evidence that either character has moved.
@@ -320,7 +352,7 @@ public final class Navigator {
         if (unstickUntil>0) {
             if (now<unstickUntil && MainObject.getDistance(p.x,p.y,unstickX,unstickY)>16
                     && (beast==null || MainObject.getDistance(p.x,p.y,beast.x,beast.y)<=55)) {
-                walkInternal(unstickX,unstickY,0,null,now);
+                walkCore(unstickX,unstickY,0,null,now,false);
                 status="Đang gỡ kẹt: bước lệch rồi tiếp tục dắt bò";
                 return false;
             }
@@ -335,7 +367,7 @@ public final class Navigator {
             status="Kẹt di chuyển; chưa có ô trống an toàn, sẽ thử lại";
             return false;
         }
-        return walkInternal(x,y,radius,beast,now);
+        return walkCore(x,y,radius,beast,now,exactPixel);
     }
 
     private boolean startUnstick(MainObject beast,long now) {
@@ -371,11 +403,16 @@ public final class Navigator {
     }
 
     private boolean walkInternal(int x, int y, int radius, MainObject beast, long now) {
+        return walkCore(x, y, radius, beast, now, false);
+    }
+
+    private boolean walkCore(int x, int y, int radius, MainObject beast, long now, boolean exactPixel) {
         Player p = GameScreen.player;
         if (p == null || p.hp <= 0 || now < transitionUntil)
             return false;
         int tile = LoadMap.wTile;
-        if (MainObject.getDistance(p.x, p.y, x, y) <= Math.max(16, radius * tile)) {
+        int arriveDist = exactPixel ? 4 : Math.max(16, radius * tile);
+        if (MainObject.getDistance(p.x, p.y, x, y) <= arriveDist) {
             stop();
             return true;
         }
@@ -410,7 +447,7 @@ public final class Navigator {
                 return false;
             }
 
-            if (bDist > 35 && now - lastBeastMovedAt > 1000) {
+            if (bDist > 40 && now - lastBeastMovedAt > 1000) {
                 returningToBeast = true;
                 status = "Bò không đi; quay lại dắt bò";
                 approachAnimal(beast,now);
@@ -430,7 +467,8 @@ public final class Navigator {
             }
         }
 
-        if (p.posTransRoad != null && Math.abs(destX - x) <= 12 && Math.abs(destY - y) <= 12) {
+        int reuseTol = exactPixel ? 3 : 12;
+        if (p.posTransRoad != null && Math.abs(destX - x) <= reuseTol && Math.abs(destY - y) <= reuseTol) {
             if (MainObject.getDistance(lastPlayerX, lastPlayerY, p.x, p.y) > 4) {
                 lastPlayerX = p.x;
                 lastPlayerY = p.y;
@@ -456,7 +494,8 @@ public final class Navigator {
             int tx=x/tile, ty=y/tile;
             boolean unsafe=tx<0 || ty<0 || tx>=w || ty>=h
                     || GameCanvas.loadmap.mapType[ty*w+tx]==1 || GameCanvas.loadmap.mapType[ty*w+tx]==-1;
-            if (unsafe || radius > 0 || MainObject.getDistance(p.x, p.y, x, y) <= 24) {
+            int stopDist = exactPixel ? 4 : 24;
+            if (unsafe || radius > 0 || MainObject.getDistance(p.x, p.y, x, y) <= stopDist) {
                 stop();
                 return !unsafe;
             }

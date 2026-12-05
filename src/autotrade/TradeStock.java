@@ -4,6 +4,7 @@ package autotrade;
 public final class TradeStock {
     public final int[] count = {-1, -1, -1};
     public boolean pearls;
+    public boolean exclusiveList;
 
     private static final String[] NORMALIZE_GROUPS = {"àáạảãâầấậẩẫăằắặẳẵ", "èéẹẻẽêềếệểễ", "ìíịỉĩ", "òóọỏõôồốộổỗơờớợởỡ", "ùúụủũưừứựửữ", "ỳýỵỷỹ", "đ"};
     private static final String NORMALIZE_REPLACEMENT = "aeiouyd";
@@ -76,6 +77,8 @@ public final class TradeStock {
                 || s.indexOf("ta khong con hang")>=0 || s.indexOf("ta khong con da quy")>=0)) {
             for (int i = 0; i < 3; i++) stock.count[i] = 0;
         }
+        stock.exclusiveList = s.indexOf("ta chi con") >= 0
+                && (stock.count[0] >= 0 || stock.count[1] >= 0 || stock.count[2] >= 0 || stock.pearls);
         return stock;
     }
 

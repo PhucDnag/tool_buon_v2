@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -1137,6 +1137,11 @@ namespace PhucHsoManager
                 EnableHeadersVisualStyles = false,
                 ScrollBars = ScrollBars.Both
             };
+            try {
+                System.Reflection.PropertyInfo dbProp = typeof(DataGridView).GetProperty(
+                    "DoubleBuffered", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                if (dbProp != null) dbProp.SetValue(dgvAccounts, true, null);
+            } catch { }
 
             dgvAccounts.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(235, 238, 242);
             dgvAccounts.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(32, 40, 48);
@@ -1423,30 +1428,36 @@ namespace PhucHsoManager
 
         private void UpdateTimer_Tick(object sender, EventArgs e)
         {
-            int runningCount = 0;
+            int runningCount = 0, selectedCount = 0;
             DateTime now = DateTime.Now;
-            bool statisticsChanged = false;
+            long nowEpochMs = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds;
+            bool statisticsChanged = false, proxyChanged = false;
 
             foreach (var acc in accounts)
             {
+                if (acc.Selected) selectedCount++;
                 statisticsChanged |= ReadStatistics(acc);
-                if (acc.IsRunning && acc.ShouldRestartStalled((long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds)) {
+                bool running = acc.IsRunning;
+                if (running && acc.ShouldRestartStalled(nowEpochMs)) {
                     if (StopAccount(acc)) {
                         LaunchProcess(acc);
                         lblStatus.Text = "Đã mở lại tài khoản do game ngừng cập nhật hoặc không phản hồi: " + acc.DisplayName;
                     }
                     continue;
                 }
-                if (acc.IsRunning && !string.IsNullOrEmpty(acc.ControlFile)) {
+                if (running && !string.IsNullOrEmpty(acc.ControlFile)) {
                     try {
                         string proxyFile = acc.ControlFile + ".proxy";
                         if (File.Exists(proxyFile)) {
                             string state = File.ReadAllText(proxyFile, Encoding.UTF8);
-                            if (state.Length > 0 && state != acc.ProxyStatus) { acc.ProxyStatus = state; lblStatus.Text = acc.DisplayName + " — Proxy: " + state; dgvAccounts.Refresh(); }
+                            if (state.Length > 0 && state != acc.ProxyStatus) { acc.ProxyStatus = state; lblStatus.Text = acc.DisplayName + " — Proxy: " + state; proxyChanged = true; }
                         }
                     } catch (IOException) { }
-                } else { acc.ProxyStatus = acc.ProxyEnabled ? "Đã bật — game chưa chạy" : "Tắt"; }
-                if (acc.IsRunning)
+                } else {
+                    string idleState = acc.ProxyEnabled ? "Đã bật — game chưa chạy" : "Tắt";
+                    if (acc.ProxyStatus != idleState) { acc.ProxyStatus = idleState; proxyChanged = true; }
+                }
+                if (running)
                 {
                     runningCount++;
 
@@ -1459,6 +1470,10 @@ namespace PhucHsoManager
                             string title = string.Format("Knight Online [{0}] - {1} ({2})", acc.Id, acc.DisplayName, FormatSlot(acc.CharacterSlot));
                             if (settings.RenameWindowTitle) Win32.RenameWindow(acc.WindowHandle, title);
                         }
+                    }
+                    if (acc.Background && acc.WindowHandle != IntPtr.Zero && Win32.IsWindowVisible(acc.WindowHandle))
+                    {
+                        ApplyWindowVisibility(acc, false);
                     }
                 }
                 else
@@ -1482,17 +1497,24 @@ namespace PhucHsoManager
                 }
             }
 
-            lblSummary.Text = string.Format("Tổng: {0} nick | Đang chạy: {1} | Đã chọn: {2}",
-                accounts.Count, runningCount, accounts.FindAll(delegate (AccountItem a) { return a.Selected; }).Count);
-            foreach (var acc in accounts) if (acc.IsRunning && acc.Background) ApplyWindowVisibility(acc, false);
+            string summaryText = string.Format("Tổng: {0} nick | Đang chạy: {1} | Đã chọn: {2}",
+                accounts.Count, runningCount, selectedCount);
+            if (lblSummary.Text != summaryText) lblSummary.Text = summaryText;
             if (statisticsChanged)
             {
                 SaveAccounts();
                 dgvAccounts.Refresh();
             }
+            else if (proxyChanged)
+            {
+                int proxyCol = dgvAccounts.Columns["ProxyStatus"] != null ? dgvAccounts.Columns["ProxyStatus"].Index : -1;
+                if (proxyCol >= 0) dgvAccounts.InvalidateColumn(proxyCol);
+                else dgvAccounts.Refresh();
+            }
             decimal totalGold = 0, unmeasured = 0, successful = 0, failed = 0;
             foreach (var acc in accounts) { totalGold += acc.TradeGold; unmeasured += acc.UnmeasuredSales; successful += acc.SuccessfulTrips; failed += acc.FailedTrips; }
-            lblGold.Text = string.Format("Tổng vàng bán hàng: {0:N0} (chưa trừ vốn) | Thành công: {2:N0} | Chưa thành công: {3:N0} | Chưa rõ số vàng: {1:N0}", totalGold, unmeasured, successful, failed);
+            string goldText = string.Format("Tổng vàng bán hàng: {0:N0} (chưa trừ vốn) | Thành công: {2:N0} | Chưa thành công: {3:N0} | Chưa rõ số vàng: {1:N0}", totalGold, unmeasured, successful, failed);
+            if (lblGold.Text != goldText) lblGold.Text = goldText;
             dgvAccounts.InvalidateColumn(13);
 
             dgvAccounts.InvalidateColumn(10);
@@ -1816,7 +1838,7 @@ namespace PhucHsoManager
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = javaExe,
-                    Arguments = "-cp \"" + launcher + ";" + microJar + "\" ManagerLauncher --resizableDevice 300 300 --id \"" + acc.Id + "\" \"" + gameJar + "\"",
+                    Arguments = "-Xms32m -Xmx160m -XX:+UseSerialGC -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 -Dsun.java2d.d3d=false -Dsun.java2d.noddraw=true -cp \"" + launcher + ";" + microJar + "\" ManagerLauncher --resizableDevice 300 300 --id \"" + acc.Id + "\" \"" + gameJar + "\"",
                     RedirectStandardInput = true,
                     WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
                     UseShellExecute = false,

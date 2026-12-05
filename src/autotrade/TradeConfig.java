@@ -9,6 +9,7 @@ public final class TradeConfig {
     public static final int[] HP = {30, 50, 70, 90};
     public static final int[] MAX_CARGO = {6, 12, 24};
     public static final String SELLER_MAP = "Thung Lũng Kỳ Bí";
+    public static final String MOUNT_MAP = "Khu phía Tây";
     public static final String[] HELL_ROUTE = {
         "Cửa Biển", "Nghĩa Địa Cát", "Vực Lún", "Đèo Hoang Sơ",
         "Đường Xuống Lòng Đất", "Cây Cầu Ma Ám", "Cổng vào Hạ Giới", "Cổng Địa Ngục"
@@ -18,6 +19,7 @@ public final class TradeConfig {
         "Thành Phố Kho Báu", "Rừng Chết", "Hang Sói Quỷ", "Cánh Đồng Sói", SELLER_MAP
     };
     public static final int BUY_INTERVAL_MS = 1000;
+    public static final long PRE_OPEN_TRAVEL_MS = 5L * 60000L;
     public static final int MAP_CONG_DIA_NGUC = 52;
     public static final int MAP_CUA_BIEN = 19;
     public static final int MAP_VACH_DA_CHEO_LEO = 39;
@@ -45,10 +47,22 @@ public final class TradeConfig {
     }
 
     // Use server-region time (UTC+7), independent of the emulator host timezone.
-    public static boolean tradingClosed(long utcMillis) {
+    public static long millisUntilOpen(long utcMillis) {
         long day = (utcMillis + 7L * 3600000L) % 86400000L;
         if (day < 0) day += 86400000L;
-        return day >= 10L * 3600000L && day < 16L * 3600000L;
+        if (day >= 10L * 3600000L && day < 16L * 3600000L) {
+            return 16L * 3600000L - day;
+        }
+        return 0L;
+    }
+
+    public static boolean tradingClosed(long utcMillis) {
+        return millisUntilOpen(utcMillis) > 0L;
+    }
+
+    public static boolean preOpenStaging(long utcMillis) {
+        long wait = millisUntilOpen(utcMillis);
+        return wait > 0L && wait <= PRE_OPEN_TRAVEL_MS;
     }
 
     public static boolean isMount(int id, int category, String name) {

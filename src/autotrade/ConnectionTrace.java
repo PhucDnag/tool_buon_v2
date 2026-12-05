@@ -17,6 +17,7 @@ public final class ConnectionTrace {
             if (!opened) {
                 opened=true;
                 File folder=new File("logs"); folder.mkdirs();
+                TradeTrace.pruneOldLogs(folder,"connection-",30);
                 output=new PrintStream(new FileOutputStream(new File(folder,"connection-"+System.currentTimeMillis()+".log")));
             }
             if (output==null || events++>=500) return;
