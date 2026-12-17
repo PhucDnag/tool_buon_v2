@@ -45,14 +45,18 @@ public final class ClientMod {
     private static long nextCachePrune;
     private static long nextEffectTrim;
     private static void pruneRuntimeCaches(long now,boolean lowDetail) {
-        if (lowDetail && now>=nextEffectTrim) {
-            nextEffectTrim=now+10000L;
+        boolean bg=maintenance.isBackground();
+        if ((bg || lowDetail) && now>=nextEffectTrim) {
+            nextEffectTrim=now+(bg ? 1000L : 10000L);
+            int cap=bg ? 0 : 16;
             try {
-                trimVector(GameScreen.vecEffInMap,16);
-                trimVector(GameScreen.vecStep,16);
-                trimVector(GameScreen.vecWeather,8);
-                trimVector(GameScreen.vecHightEffAuto,16);
-                trimVector(GameScreen.VecNum,16);
+                if (bg) trimVector(GameScreen.vecDataeff,0);
+                trimVector(GameScreen.vecEffInMap,cap);
+                trimVector(GameScreen.vecStep,cap);
+                trimVector(GameScreen.vecWeather,bg ? 0 : 8);
+                trimVector(GameScreen.vecHightEffAuto,cap);
+                trimVector(GameScreen.VecNum,cap);
+                if (bg) trimVector(GameScreen.arrowsUp,0);
             } catch (Throwable ignored) {}
         }
         if (now<nextCachePrune) return;
@@ -73,6 +77,22 @@ public final class ClientMod {
         if (v!=null && v.size()>limit) v.removeAllElements();
     }
     public static boolean shouldPaint() { return maintenance.paint(System.currentTimeMillis()); }
+    public static void canvasRepaint(javax.microedition.lcdui.Canvas canvas) {
+        if (!maintenance.isBackground() && canvas!=null) canvas.repaint();
+    }
+    public static void canvasServiceRepaints(javax.microedition.lcdui.Canvas canvas) {
+        if (!maintenance.isBackground() && canvas!=null) canvas.serviceRepaints();
+    }
+    public static void canvasSleep(long ms) throws InterruptedException {
+        if (ms<=0) return;
+        if (maintenance.isBackground()) {
+            long rounded=((ms+9L)/10L)*10L;
+            if (rounded<40L) rounded=40L;
+            Thread.sleep(rounded);
+        } else {
+            Thread.sleep(ms);
+        }
+    }
     private static void pollManager(long now) {
         int command=managerControl.poll(System.getProperty("phuc.control"),now);
         if (command<0) return;
@@ -734,6 +754,24 @@ public final class ClientMod {
     }
     public static void serverText(String text) {
         lastNetworkActivity=System.currentTimeMillis(); init(); live.serverText(text); record("SERVER "+text); }
+    public static void onItemPickedUp(MainObject item) {
+        if (item==null) return;
+        item.isRemove=true;
+        item.time=-1;
+        if (live!=null) live.onItemPickedUp(item);
+    }
+    public static void onObjectHpPacket(GameObjects.Object_Effect_Skill eff) {
+        if (eff==null || eff.tem!=1 || eff.hpLast<0) return;
+        try {
+            MainObject obj=MainObject.get_Object(eff.ID,(byte)1);
+            if (obj!=null && !obj.isRemove && obj.isMonstervantieu()) {
+                if (eff.hpLast<obj.hp || (obj.hp<=0 && eff.hpLast>0)) {
+                    obj.hp=eff.hpLast;
+                    nextTick=0;
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
     private static void record(String line) {
         if (!diagnostics) return;
         System.out.println("[PhucTrade] "+line);

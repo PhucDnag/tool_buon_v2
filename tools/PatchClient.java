@@ -65,6 +65,14 @@ public final class PatchClient implements Opcodes {
                                 super.visitVarInsn(ALOAD,3);
                                 call("serverNamedShop","(LCLib/mVector;IILjava/lang/String;)V");
                             }
+                            if (owner.equals("GameObjects/MainObject") && name.equals("setVx_Vy_Item") && desc.equals("(II)V")) {
+                                super.visitVarInsn(ALOAD,0);
+                                call("onItemPickedUp","(LGameObjects/MainObject;)V");
+                            }
+                            if (owner.equals("GameObjects/Object_Effect_Skill") && name.equals("setHP") && desc.equals("(II)V")) {
+                                super.visitVarInsn(ALOAD,0);
+                                call("onObjectHpPacket","(LGameObjects/Object_Effect_Skill;)V");
+                            }
                         }
                         super.visitInsn(opcode);
                     }
@@ -135,6 +143,17 @@ public final class PatchClient implements Opcodes {
                         }
                     }
                     public void visitMethodInsn(int opcode,String calledOwner,String calledName,String descriptor,boolean isInterface) {
+                        if (owner.equals("com/silverknight/TemCanvas") && name.equals("run")) {
+                            if (opcode==INVOKEVIRTUAL && calledName.equals("repaint") && descriptor.equals("()V")) {
+                                call("canvasRepaint","(Ljavax/microedition/lcdui/Canvas;)V"); return;
+                            }
+                            if (opcode==INVOKEVIRTUAL && calledName.equals("serviceRepaints") && descriptor.equals("()V")) {
+                                call("canvasServiceRepaints","(Ljavax/microedition/lcdui/Canvas;)V"); return;
+                            }
+                            if (opcode==INVOKESTATIC && calledOwner.equals("java/lang/Thread") && calledName.equals("sleep") && descriptor.equals("(J)V")) {
+                                call("canvasSleep","(J)V"); return;
+                            }
+                        }
                         if (owner.equals("netcommand/global/ReadMessenge") && name.equals("npcInfo")
                                 && calledOwner.equals("Main/GameCanvas") && calledName.equals("end_Dialog") && descriptor.equals("()V")) {
                             call("finishNpcDialog","()V"); return;
@@ -184,7 +203,7 @@ public final class PatchClient implements Opcodes {
                 byte[] bytes=read(input.getInputStream(entry));
                 if (name.endsWith(".class")) {
                     String owner=name.substring(0,name.length()-6);
-                    if (owner.equals("GameScreen/LoginScreen") || owner.equals("CLib/Session_ME") || owner.equals("CLib/Session_ME$MessageCollector") || owner.equals("Main/GameCanvas") || owner.equals("GameScreen/GameScreen") || owner.equals("GameObjects/MainObject")
+                    if (owner.equals("com/silverknight/TemCanvas") || owner.equals("GameScreen/LoginScreen") || owner.equals("CLib/Session_ME") || owner.equals("CLib/Session_ME$MessageCollector") || owner.equals("Main/GameCanvas") || owner.equals("GameScreen/GameScreen") || owner.equals("GameObjects/MainObject") || owner.equals("GameObjects/Object_Effect_Skill")
                             || owner.equals("netcommand/global/GlobalLogicHandler") || owner.equals("netcommand/global/GlobalService")
                             || owner.equals("netcommand/global/ReadMessenge") || owner.equals("Model/Menu2")
                             || owner.equals("InterfaceComponents/MsgDialog") || owner.equals("InterfaceComponents/TabShopNew")
@@ -196,7 +215,7 @@ public final class PatchClient implements Opcodes {
         } finally { out.close(); input.close(); }
         String[] required={"healthReceive","healthSend","traceSend","traceConnect","traceNetworkError","tick","appendMenu","paint","disconnected","serverMenu","displayName","npcChat","npcChat/chat_npc","npcChat/npcInfo","npcChat/chatPopup","stockRequested","serverDialog","serverDialogOne","serverNamedShop","serverText","pointerClick","keyPress","hideTradeShop","hideTradeMenu"};
         for (String hook:required) if (!hits.contains(hook)) throw new IllegalStateException("Missing hook: "+hook);
-        for (String hook:new String[]{"managerLogin/setScreen","managerLogin/loadUser_Pass","prepareManagerLogin","shouldPaint","paintLowDetail","hideEffects"})
+        for (String hook:new String[]{"managerLogin/setScreen","managerLogin/loadUser_Pass","prepareManagerLogin","shouldPaint","canvasRepaint","canvasServiceRepaints","canvasSleep","paintLowDetail","hideEffects","onItemPickedUp","onObjectHpPacket"})
             if (!hits.contains(hook)) throw new IllegalStateException("Missing hook: "+hook);
         java.nio.file.Files.move(temporary.toPath(),destination.toPath(),java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         System.out.println("Patched hooks: "+hits);

@@ -28,6 +28,7 @@ public final class RuntimeMaintenance {
     private int gcMinutes;
     private boolean background;
     private long nextMemoryCheck, nextLowMemGc;
+    public boolean isBackground() { return background; }
     public boolean paint(long now) {
         if (!background) return true;
         if (now<nextPaint) return false;

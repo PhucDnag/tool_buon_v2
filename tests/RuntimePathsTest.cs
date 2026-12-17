@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using PhucHsoManager;
 public class RuntimePathsTest : MarshalByRefObject
@@ -153,8 +153,164 @@ public class RuntimePathsTest : MarshalByRefObject
             File.Delete(old); File.Delete(current);
             File.WriteAllText(Path.Combine(root, "KnightOnline_v403.jar"), "original");
             Check(RuntimePaths.FindJar(root, "", true) == "", "Never silently use unpatched client");
-            Console.WriteLine("PASS runtime detection: 7 assertions");
+            string emptyRoot = Path.Combine(root, "vps-root");
+            string shimDir = Path.Combine(root, "Common Files", "Oracle", "Java", "javapath");
+            string java8Dir = Path.Combine(root, "Common Files", "Oracle", "Java", "java8path");
+            string realHome = Path.Combine(root, "RealJava", "jre1.8.0_421");
+            Directory.CreateDirectory(emptyRoot);
+            Directory.CreateDirectory(shimDir);
+            Directory.CreateDirectory(java8Dir);
+            Directory.CreateDirectory(Path.Combine(realHome, "bin"));
+            string shimJava = Path.Combine(shimDir, "java.exe");
+            string java8Shim = Path.Combine(java8Dir, "java.exe");
+            string realJava = Path.Combine(realHome, "bin", "java.exe");
+            File.WriteAllText(shimJava, "shim");
+            File.WriteAllText(java8Shim, "shim8");
+            File.WriteAllText(realJava, "real");
+            Check(RuntimePaths.IsJavaShimPath(shimJava) && RuntimePaths.IsJavaShimPath(java8Shim) && !RuntimePaths.IsJavaShimPath(realJava),
+                "Identify Oracle javapath/java8path shims vs real JRE binaries");
+            string prevJavaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
+            try {
+                Environment.SetEnvironmentVariable("JAVA_HOME", realHome);
+                Check(RuntimePaths.FindJava(emptyRoot, shimJava) == realJava,
+                    "Auto-upgrade saved Oracle javapath wrapper to real JRE installation");
+                Check(RuntimePaths.FindJava(emptyRoot, @"Z:\pc-at-home\jre1.8.0_503\bin\java.exe") == realJava,
+                    "Copied config from another PC resolves to real JRE instead of wrapper");
+            } finally {
+                Environment.SetEnvironmentVariable("JAVA_HOME", prevJavaHome);
+            }
+            Console.WriteLine("PASS runtime detection and Oracle javapath shim avoidance: 10 assertions");
         } finally { Directory.Delete(root, true); }
+        TestChildProcessWindowManagement();
+    }
+
+    static void TestChildProcessWindowManagement()
+    {
+        string file = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "accounts.json");
+        byte[] backup = File.Exists(file) ? File.ReadAllBytes(file) : null;
+        string cfgFile = AppSettings.SettingsFile;
+        byte[] cfgBackup = File.Exists(cfgFile) ? File.ReadAllBytes(cfgFile) : null;
+        string pidFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "child-pid-" + Guid.NewGuid().ToString("N") + ".txt");
+        string psExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"WindowsPowerShell\v1.0\powershell.exe");
+        string childScript = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = 'VPS Child Game Frame'; $f.Width = 220; $f.Height = 220; $f.Show(); $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt 25000) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 25 }";
+        string encodedChild = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(childScript));
+        string wrapperScript = "$c = Start-Process -FilePath '" + psExe.Replace("'", "''") + "' -ArgumentList '-NoProfile','-STA','-EncodedCommand','" + encodedChild + "' -PassThru; [IO.File]::WriteAllText('" + pidFile.Replace("'", "''") + "', $c.Id.ToString()); Wait-Process -Id $c.Id";
+        string encodedWrapper = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(wrapperScript));
+        System.Diagnostics.Process wrapper = null;
+        int childPid = 0;
+        try {
+            File.WriteAllText(file, "[{\"Id\":\"vps_acc\",\"Username\":\"vps-user\"}]");
+            wrapper = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo {
+                FileName = psExe,
+                Arguments = "-NoProfile -NonInteractive -EncodedCommand " + encodedWrapper,
+                UseShellExecute = false, CreateNoWindow = true, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+            });
+            var native = typeof(MainForm).Assembly.GetType("PhucHsoManager.Win32");
+            var discover = native.GetMethod("FindMainWindow", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            var isVisible = native.GetMethod("IsWindowVisible", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            IntPtr childWindow = IntPtr.Zero;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline) {
+                if (childPid == 0 && File.Exists(pidFile)) int.TryParse(File.ReadAllText(pidFile).Trim(), out childPid);
+                childWindow = (IntPtr)discover.Invoke(null, new object[] { wrapper.Id });
+                if (childPid > 0 && childWindow != IntPtr.Zero && (bool)isVisible.Invoke(null, new object[] { childWindow })) break;
+                System.Threading.Thread.Sleep(50);
+            }
+            Check(childPid > 0 && childPid != wrapper.Id, "Wrapper spawns distinct child PID like Oracle javapath");
+            Check(childWindow != IntPtr.Zero, "FindMainWindow discovers window owned by child PID from wrapper PID");
+            using (var form = new MainForm()) {
+                var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+                ((System.Windows.Forms.Timer)typeof(MainForm).GetField("updateTimer", flags).GetValue(form)).Stop();
+                var rows = (System.Collections.Generic.List<AccountItem>)typeof(MainForm).GetField("accounts", flags).GetValue(form);
+                rows[0].Process = wrapper;
+                var visibility = typeof(MainForm).GetMethod("SetAllVisible", flags);
+                visibility.Invoke(form, new object[] { false });
+                DateTime hideDeadline = DateTime.UtcNow.AddSeconds(3);
+                while ((bool)isVisible.Invoke(null, new object[] { childWindow }) && DateTime.UtcNow < hideDeadline) {
+                    System.Threading.Thread.Sleep(30);
+                }
+                Check(!(bool)isVisible.Invoke(null, new object[] { childWindow }), "Hide all hides child-process game window on VM/VPS");
+                using (var prioCheck = System.Diagnostics.Process.GetProcessById(childPid)) {
+                    DateTime prioDeadline = DateTime.UtcNow.AddSeconds(2);
+                    while (prioCheck.PriorityClass != System.Diagnostics.ProcessPriorityClass.BelowNormal && DateTime.UtcNow < prioDeadline) {
+                        System.Threading.Thread.Sleep(30);
+                        prioCheck.Refresh();
+                    }
+                    Check(prioCheck.PriorityClass == System.Diagnostics.ProcessPriorityClass.BelowNormal, "Hidden child JVM lowered to BelowNormal priority to prevent VPS lag");
+                }
+                visibility.Invoke(form, new object[] { true });
+                DateTime showDeadline = DateTime.UtcNow.AddSeconds(3);
+                while (!(bool)isVisible.Invoke(null, new object[] { childWindow }) && DateTime.UtcNow < showDeadline) {
+                    System.Threading.Thread.Sleep(30);
+                }
+                Check((bool)isVisible.Invoke(null, new object[] { childWindow }), "Show all restores child-process game window on VM/VPS");
+                using (var prioRestore = System.Diagnostics.Process.GetProcessById(childPid)) {
+                    DateTime prioDeadline = DateTime.UtcNow.AddSeconds(2);
+                    while (prioRestore.PriorityClass != System.Diagnostics.ProcessPriorityClass.Normal && DateTime.UtcNow < prioDeadline) {
+                        System.Threading.Thread.Sleep(30);
+                        prioRestore.Refresh();
+                    }
+                    Check(prioRestore.PriorityClass == System.Diagnostics.ProcessPriorityClass.Normal, "Restored child JVM returns to Normal priority");
+                }
+                IntPtr ensureHandle = form.Handle;
+                Check(ensureHandle != IntPtr.Zero, "Create main form handle for async status marshaling");
+                var cmbRam = (System.Windows.Forms.ComboBox)typeof(MainForm).GetField("cmbRamCleanup", flags).GetValue(form);
+                var statusLabel = (System.Windows.Forms.ToolStripStatusLabel)typeof(MainForm).GetField("lblStatus", flags).GetValue(form);
+                string ramControl = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ram-select-test-" + Guid.NewGuid().ToString("N") + ".cmd");
+                rows[0].ControlFile = ramControl;
+                try {
+                    Check(cmbRam != null && cmbRam.Items.Count >= 8, "Main toolbar exposes RAM cleanup interval select dropdown");
+                    int idx15 = -1, idxOff = -1;
+                    for (int i = 0; i < cmbRam.Items.Count; i++) {
+                        string text = cmbRam.Items[i].ToString();
+                        if (text.Contains("15 phút")) idx15 = i;
+                        if (text.Contains("Tắt")) idxOff = i;
+                    }
+                    Check(idx15 >= 0 && idxOff >= 0, "Preset intervals include 15 minutes and Off");
+                    cmbRam.SelectedIndex = idx15;
+                    DateTime rtDeadline = DateTime.UtcNow.AddSeconds(2);
+                    string rtContent = "";
+                    while (!rtContent.EndsWith(":15") && DateTime.UtcNow < rtDeadline) {
+                        try { if (File.Exists(ramControl + ".runtime")) rtContent = File.ReadAllText(ramControl + ".runtime").Trim(); }
+                        catch (IOException) { }
+                        if (!rtContent.EndsWith(":15")) System.Threading.Thread.Sleep(25);
+                    }
+                    Check(rtContent == "0:15",
+                        "Selecting RAM cleanup interval persists and pushes new interval to running game");
+                    Check(AppSettings.Load().MemoryCleanupMinutes == 15, "Selected RAM cleanup interval saves to manager_config.json");
+                    typeof(MainForm).GetMethod("TriggerRamCleanup", flags).Invoke(form, new object[] { false });
+                    DateTime cleanDeadline = DateTime.UtcNow.AddSeconds(3);
+                    while (!statusLabel.Text.StartsWith("Đã dọn RAM") && DateTime.UtcNow < cleanDeadline) {
+                        System.Windows.Forms.Application.DoEvents();
+                        System.Threading.Thread.Sleep(25);
+                    }
+                    Check(statusLabel.Text.StartsWith("Đã dọn RAM cho 1 tab game"), "Manual RAM cleanup trims child process tree and reports freed memory");
+                    cmbRam.SelectedIndex = idxOff;
+                    DateTime offDeadline = DateTime.UtcNow.AddSeconds(2);
+                    while (rtContent != "0:0" && DateTime.UtcNow < offDeadline) {
+                        try { if (File.Exists(ramControl + ".runtime")) rtContent = File.ReadAllText(ramControl + ".runtime").Trim(); }
+                        catch (IOException) { }
+                        if (rtContent != "0:0") System.Threading.Thread.Sleep(25);
+                    }
+                    Check(AppSettings.Load().MemoryCleanupMinutes == 0, "Selecting Off disables periodic RAM cleanup");
+                } finally {
+                    rows[0].ControlFile = null;
+                    try { if (File.Exists(ramControl + ".runtime")) File.Delete(ramControl + ".runtime"); } catch { }
+                }
+                using (var childObserver = System.Diagnostics.Process.GetProcessById(childPid)) {
+                    typeof(MainForm).GetMethod("StopAll", flags).Invoke(form, null);
+                    Check(childObserver.WaitForExit(3000), "Stopping wrapper process also terminates child JVM process");
+                }
+                wrapper = null;
+            }
+            Console.WriteLine("PASS child-process wrapper window hide/restore/stop on VM/VPS");
+        } finally {
+            if (wrapper != null) { try { if (!wrapper.HasExited) wrapper.Kill(); wrapper.Dispose(); } catch { } }
+            if (childPid > 0) { try { var cp = System.Diagnostics.Process.GetProcessById(childPid); if (!cp.HasExited) cp.Kill(); cp.Dispose(); } catch { } }
+            if (File.Exists(pidFile)) File.Delete(pidFile);
+            if (backup == null) File.Delete(file); else File.WriteAllBytes(file, backup);
+            if (cfgBackup == null) { if (File.Exists(cfgFile)) File.Delete(cfgFile); } else File.WriteAllBytes(cfgFile, cfgBackup);
+        }
     }
 
     static void TestManagerLifecycle()
@@ -214,7 +370,8 @@ public class RuntimePathsTest : MarshalByRefObject
                 rows[0].Process = System.Diagnostics.Process.GetCurrentProcess();
                 // Reverse the bound order to catch any accidental row-index lookup.
                 grid.DataSource = new System.ComponentModel.BindingList<AccountItem>(new System.Collections.Generic.List<AccountItem> { rows[1], rows[0] });
-                form.CreateControl(); grid.CreateControl();
+                IntPtr ensureHandle = form.Handle;
+                Check(ensureHandle != IntPtr.Zero, "Create main form handle for async status marshaling"); grid.CreateControl();
                 var selected = typeof(MainForm).GetMethod("GetSelectedAccount", flags);
                 grid.CurrentCell = grid.Rows[1].Cells[3];
                 Check(object.ReferenceEquals(selected.Invoke(form, null), rows[0]), "Actions target bound account, independent of list order");

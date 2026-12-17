@@ -93,6 +93,45 @@ public final class LiveTrade implements TradeEngine.Port {
     private int cargoRequestAnimal=-1, cargoRequestMap=-1;
     private long cargoRequestAt;
     private long nextRecoverySave;
+    private final int[] ignoredDropIds=new int[16];
+    private int ignoredDropCount;
+    private long ignoredDropsSince;
+    private int pickupTargetId=-1, pickupTargetAttempts;
+    private long pickupTargetSince;
+    private long nextBeastHpSync;
+    private void clearIgnoredDrops() {
+        ignoredDropCount=0; ignoredDropsSince=0;
+        pickupTargetId=-1; pickupTargetAttempts=0; pickupTargetSince=0;
+    }
+    private boolean isIgnoredDrop(int id) {
+        for (int i=0;i<ignoredDropCount;i++) if (ignoredDropIds[i]==id) return true;
+        return false;
+    }
+    private void ignoreDrop(int id) {
+        if (id<0 || isIgnoredDrop(id)) return;
+        if (ignoredDropCount==0) ignoredDropsSince=lastNow;
+        if (ignoredDropCount<ignoredDropIds.length) {
+            ignoredDropIds[ignoredDropCount++]=id;
+        } else {
+            System.arraycopy(ignoredDropIds,1,ignoredDropIds,0,ignoredDropIds.length-1);
+            ignoredDropIds[ignoredDropIds.length-1]=id;
+        }
+    }
+    private boolean isPickableGemDrop(MainObject drop) {
+        return drop!=null && !drop.isRemove && !isIgnoredDrop(drop.ID)
+                && (drop.typeObject==3 || drop.typeObject==4 || drop.typeObject==5 || drop.typeObject==7)
+                && (TradeSignals.gem(drop.name,0) || TradeSignals.gem(drop.name,1) || TradeSignals.gem(drop.name,2));
+    }
+    public void onItemPickedUp(MainObject item) {
+        if (item==null) return;
+        if (pickupTargetId==item.ID) {
+            pickupTargetId=-1; pickupTargetAttempts=0; pickupTargetSince=0;
+        }
+        if (active() && engine.state==TradeEngine.WAIT_NEW
+                && (TradeSignals.gem(item.name,0) || TradeSignals.gem(item.name,1) || TradeSignals.gem(item.name,2))) {
+            if (cargoRequestAt>lastNow-1400L) cargoRequestAt=lastNow-1400L;
+        }
+    }
     /** A real user input takes ownership of an outstanding animal dialog. */
     public void manualInput() { cargoRequestAnimal=-1; }
     /** An animal inventory belongs to the user only when auto is paused/stopped
@@ -126,9 +165,8 @@ public final class LiveTrade implements TradeEngine.Port {
     }
     public int expectedMaxCargo() {
         if (beast != null) {
-            for (int i = 0; i < TradeConfig.ANIMALS.length; i++) {
-                if (TradeSignals.animal(beast.name, i)) return TradeConfig.MAX_CARGO[i];
-            }
+            int species = TradeSignals.animalSpecies(beast.name);
+            if (species >= 0 && species < TradeConfig.MAX_CARGO.length) return TradeConfig.MAX_CARGO[species];
             if (freshSummon && summonedKind >= 0 && summonedKind < TradeConfig.MAX_CARGO.length) {
                 return TradeConfig.MAX_CARGO[summonedKind];
             }
@@ -165,7 +203,7 @@ public final class LiveTrade implements TradeEngine.Port {
         resumeEscorting=stoppedEscorting && stoppedGem==config.gem && stoppedMarket==config.market;
         stoppedEscorting=false; resumeEscortUntil=now+20000; leashSecured=false;
         resumeBuying=stoppedBuying || stoppedAnimal>=0 && stoppedGem!=config.gem; stoppedBuying=false;
-        clearIntent(); detail=""; view.cargo=-1; view.full=false; view.cargoRevision=0;
+        clearIntent(); clearIgnoredDrops(); nextBeastHpSync=0; detail=""; view.cargo=-1; view.full=false; view.cargoRevision=0;
         verifyEmptyCargo=false; freshSummon=false; summonedKind=-1; ambiguousRejectMask=0;
         hadBeast=false; oldBeast=-1; deadBeastMap=-1; absentAt=0; summoned=false; recalled=false; reconnecting=false;
         infoAttempts=0; queriedNpc=-10000;
@@ -229,12 +267,20 @@ public final class LiveTrade implements TradeEngine.Port {
     }
     public synchronized boolean animalCargo(String name,int count) {
         if (!active() || beast==null || count<0) return false;
-        String normName=TradeStock.normalize(name);
-        String normBeast=TradeStock.normalize(beast.name);
-        boolean isTradeAnimalName=normName.equals(normBeast)
-                || normName.equals("hanh trang") || normName.equals("hanh trang thu")
-                || normName.equals("hang tren thu") || normName.equals("thong tin thu")
-                || normName.equals("thong tin thu buon");
+        String normName=TradeStock.normalize(name).trim();
+        if (normName.indexOf("ngua")>=0 || normName.indexOf("cua hang")>=0) return false;
+        String normBeast=TradeStock.normalize(beast.name).trim();
+        int beastSpecies=TradeSignals.animalSpecies(beast.name);
+        int titleSpecies=TradeSignals.animalSpecies(name);
+        if (beastSpecies>=0 && titleSpecies>=0 && beastSpecies!=titleSpecies) return false;
+        boolean sameSpecies=beastSpecies>=0 && titleSpecies==beastSpecies;
+        boolean genericCargoTitle=titleSpecies<0 && TradeSignals.contains(normName,new String[]{
+            "hanh trang", "hang tren thu", "thong tin thu", "tui hang", "van tieu", "thu buon"
+        });
+        boolean emptyRequestedTitle=normName.length()==0
+                && cargoRequestAnimal==beast.ID && lastNow-cargoRequestAt<=10000L;
+        boolean isTradeAnimalName=(normBeast.length()>0 && normName.equals(normBeast))
+                || sameSpecies || genericCargoTitle || emptyRequestedTitle;
         if (!isTradeAnimalName) return false;
         Event e=new Event(); e.type=6; e.id=beast.ID; e.menu=count; e.map=GameCanvas.loadmap.idMap; enqueue(e);
         return true;
@@ -308,10 +354,11 @@ public final class LiveTrade implements TradeEngine.Port {
     public void sell() { begin(SELL,0); saleSent=false; saleAcknowledged=false; saleAmount=-1; sentAt=0; menu=null; sellStart=lastNow; saleConfirmedAt=0; lastConfirmedText=null; coinsBeforeSale=(GameScreen.player!=null ? GameScreen.player.coin : -1); }
     public void recall() {
         purchaseSent=false; itemPurchaseSent=false; cachedShop=null;
+        clearIgnoredDrops();
         begin(RECALL,config.animal); recalled=false;
         if (beast!=null) {
-            for (int i=0;i<TradeConfig.ANIMALS.length;i++)
-                if (TradeSignals.animal(beast.name,i)) { argument=i; config.animal=i; break; }
+            int species=TradeSignals.animalSpecies(beast.name);
+            if (species>=0 && species<TradeConfig.ANIMALS.length) { argument=species; config.animal=species; }
             Player.autoItem=new AutoGetItem((byte)0,(byte)0,(byte)0);
         }
     }
@@ -398,7 +445,7 @@ public final class LiveTrade implements TradeEngine.Port {
         verifyEmptyCargo=false; freshSummon=false; summonedKind=-1; ambiguousRejectMask=0;
         earnings.abandon();
         detail="";
-        clearIntent(); hadBeast=false; absentAt=0; view.cargo=0; view.full=false; view.animalMissing=false; leashSecured=false;
+        clearIntent(); clearIgnoredDrops(); nextBeastHpSync=0; hadBeast=false; absentAt=0; view.cargo=0; view.full=false; view.animalMissing=false; leashSecured=false;
         reconnecting=false; resumeEscorting=false; resumeBuying=false; cargoRequestAnimal=-1;
         oldBeast=-1; deadBeastMap=-1; navigation.resetJourney();
         lastBeastMap=""; lastBeastX=-1; lastBeastY=-1; recoveryMap="";
@@ -407,7 +454,7 @@ public final class LiveTrade implements TradeEngine.Port {
     public void disconnected() {
         if (!active()) return;
         view.connected=false; engine.tick(view,System.currentTimeMillis());
-        clearIntent();
+        clearIntent(); clearIgnoredDrops(); nextBeastHpSync=0;
         resetMountBuy(0);
         synchronized (this) { events.removeAllElements(); }
         reconnecting=true; freshSummon=false; summonedKind=-1; ambiguousRejectMask=0; view.cargo=-1; view.full=false; buyer=null; seller=null; queriedNpc=-10000; leashSecured=false;
@@ -482,14 +529,18 @@ public final class LiveTrade implements TradeEngine.Port {
         if (engine.state!=TradeEngine.TO_SELL) leashSecured=false;
         if (GameCanvas.loadmap.idMap!=lastMap) {
             lastMap=GameCanvas.loadmap.idMap; buyer=null; seller=null; menu=null; shop=null; cachedShop=null; scanIndex=0; queriedNpc=-10000; leashSecured=false;
+            clearIgnoredDrops(); nextBeastHpSync=0;
+        }
+        if (engine.state==TradeEngine.WAIT_NEW && ignoredDropCount>0 && view.cargo<=0 && !view.full
+                && ignoredDropsSince>0 && now-ignoredDropsSince>=10000L) {
+            clearIgnoredDrops();
         }
         view.gemDrops=false;
-        boolean beastHasCargo=beast!=null && (view.cargo>0 || view.full) && engine.state!=TradeEngine.WAIT_NEW;
+        boolean beastHasCargo=beast!=null && (view.full || (view.cargo>0 && engine.state!=TradeEngine.WAIT_NEW));
         if (!beastHasCargo) {
             for (int i=0;i<GameScreen.Vecplayers.size();i++) {
                 MainObject drop=(MainObject)GameScreen.Vecplayers.elementAt(i);
-                if (drop!=null && !drop.isRemove && (drop.typeObject==3 || drop.typeObject==4 || drop.typeObject==5 || drop.typeObject==7)
-                        && (TradeSignals.gem(drop.name,0) || TradeSignals.gem(drop.name,1) || TradeSignals.gem(drop.name,2))) view.gemDrops=true;
+                if (isPickableGemDrop(drop)) { view.gemDrops=true; break; }
             }
         }
         boolean wasDead=view.dead;
@@ -497,6 +548,7 @@ public final class LiveTrade implements TradeEngine.Port {
         if (view.dead && !wasDead) clearIntent();
         view.hasReviveItem=view.dead && hasReviveItem();
         view.animal=beast!=null;
+        view.animalId=beast!=null ? beast.ID : -1;
         if (beast!=null) deadBeastMap=-1;
         else if (lastObservedBeast!=null && lastObservedBeast.hp<=0
                 && Navigator.same(lastBeastMap,GameCanvas.loadmap.nameMap))
@@ -510,17 +562,17 @@ public final class LiveTrade implements TradeEngine.Port {
         }
         if (beast!=null) {
             recoveryMap="";
-            if (beast.ID!=oldBeast) verifyEmptyCargo=false;
+            if (beast.ID!=oldBeast) { verifyEmptyCargo=false; nextBeastHpSync=0; }
             if (oldBeast>=0 && beast.ID!=oldBeast && engine.state==TradeEngine.WAIT_REPLACE) {
                 // No invisible frame is guaranteed between old and new spawns.
-                clearIntent(); freshSummon=false; ambiguousRejectMask=0; view.cargo=-1; view.full=false; lastInfo=0;
+                clearIntent(); freshSummon=false; ambiguousRejectMask=0; view.cargo=-1; view.full=false; lastInfo=0; cargoRequestAt=0;
                 engine.onReplacementObserved(now);
             }
             if (oldBeast>=0 && beast.ID!=oldBeast && engine.state!=TradeEngine.SUMMON
                     && engine.state!=TradeEngine.WAIT_NEW && engine.state!=TradeEngine.WAIT_REPLACE) {
                 // Cargo belongs to one animal. A different visible animal is
                 // not proof that the previous purchase/full-load still exists.
-                clearIntent(); freshSummon=false; ambiguousRejectMask=0; view.cargo=-1; view.full=false; lastInfo=0;
+                clearIntent(); freshSummon=false; ambiguousRejectMask=0; view.cargo=-1; view.full=false; lastInfo=0; cargoRequestAt=0;
                 engine.onAnimalNotFound(view,now);
             }
             hadBeast=true; absentAt=0; view.hp=beast.hp; view.maxHp=beast.maxHp;
@@ -544,7 +596,7 @@ public final class LiveTrade implements TradeEngine.Port {
                 // Automatic replacement skips summon(), so invalidate both
                 // pieces of the old inventory here, not just its count.
                 freshSummon=false; ambiguousRejectMask=0;
-                view.cargo=-1; view.full=false; lastInfo=0; summoned=false; intent=0;
+                view.cargo=-1; view.full=false; lastInfo=0; cargoRequestAt=0; summoned=false; intent=0;
             }
             oldBeast=beast.ID;
         } else {
@@ -688,17 +740,25 @@ public final class LiveTrade implements TradeEngine.Port {
             return;
         }
         if (view.dead) return;
+        if (beast!=null && now>=nextBeastHpSync
+                && (engine.state==TradeEngine.TO_SELL || engine.state==TradeEngine.SELL
+                    || engine.state==TradeEngine.BUY || engine.state==TradeEngine.WAIT_BUY
+                    || engine.state==TradeEngine.STOCK || engine.state==TradeEngine.RESYNC)) {
+            nextBeastHpSync=now+2000L;
+            GlobalService.gI().monster_info((short)beast.ID);
+        }
         // Query only while the count is unknown/unconfirmed or gems are still
         // being picked up. Once non-empty cargo is confirmed and no drops remain,
         // stop reopening the animal inventory.
         boolean needCargo=engine.state==TradeEngine.RESYNC
-                || (engine.state==TradeEngine.WAIT_NEW && (view.cargo<=0 || view.gemDrops));
-        if (needCargo && beast!=null && now-cargoRequestAt>=3000) {
+                || (engine.state==TradeEngine.WAIT_NEW && !view.full && (view.cargo<=0 || view.gemDrops));
+        long cargoPollMs=(engine.state==TradeEngine.WAIT_NEW && !view.gemDrops) ? 2000L : 3000L;
+        if (needCargo && beast!=null && now-cargoRequestAt>=cargoPollMs) {
             cargoRequestAnimal=beast.ID; cargoRequestMap=GameCanvas.loadmap.idMap; cargoRequestAt=now;
             info(now);
         }
         if (engine.state==TradeEngine.RESYNC) return;
-        beastHasCargo=beast!=null && (view.cargo>0 || view.full) && engine.state!=TradeEngine.WAIT_NEW;
+        beastHasCargo=beast!=null && (view.full || (view.cargo>0 && engine.state!=TradeEngine.WAIT_NEW));
         if (beastHasCargo) view.gemDrops=false;
         if (view.animal && !beastHasCargo && engine.state!=TradeEngine.RECALL
                 && engine.state!=TradeEngine.WAIT_RECALL && (view.gemDrops || engine.state==TradeEngine.WAIT_NEW)) {
@@ -706,11 +766,25 @@ public final class LiveTrade implements TradeEngine.Port {
             if (nearestGem!=null) {
                 if (Player.autoItem==null) Player.autoItem=new AutoGetItem((byte)0,(byte)0,(byte)0);
                 int d=MainObject.getDistance(GameScreen.player.x,GameScreen.player.y,nearestGem.x,nearestGem.y);
+                int beastDist=MainObject.getDistance(beast.x,beast.y,nearestGem.x,nearestGem.y);
                 if (d<=48 && now>=nextPickup) {
                     nextPickup=now+250;
                     GlobalService.gI().Get_Item_Map((short)nearestGem.ID,(byte)nearestGem.typeObject);
+                    if (d<=36 && beastDist<=96) {
+                        if (pickupTargetId!=nearestGem.ID) {
+                            pickupTargetId=nearestGem.ID; pickupTargetAttempts=1; pickupTargetSince=now;
+                        } else {
+                            pickupTargetAttempts++;
+                            if (pickupTargetAttempts>=8 && now-pickupTargetSince>=2500L) {
+                                ignoreDrop(nearestGem.ID);
+                                pickupTargetId=-1; pickupTargetAttempts=0; pickupTargetSince=0;
+                                if (view.cargo<=0 && !view.full) cargoRequestAt=0;
+                            }
+                        }
+                    }
                 }
                 if (d>20) navigation.walk(nearestGem.x,nearestGem.y,1,beast,now);
+                else if (view.distance>60) navigation.approachAnimal(beast,now);
                 detail="Nhặt "+nearestGem.name;
                 return;
             } else if (view.gemDrops) {
@@ -822,8 +896,7 @@ public final class LiveTrade implements TradeEngine.Port {
         MainObject nearest=null; int best=Integer.MAX_VALUE;
         for (int i=0;i<GameScreen.Vecplayers.size();i++) {
             MainObject drop=(MainObject)GameScreen.Vecplayers.elementAt(i);
-            if (drop!=null && !drop.isRemove && (drop.typeObject==3 || drop.typeObject==4 || drop.typeObject==5 || drop.typeObject==7)
-                    && (TradeSignals.gem(drop.name,0) || TradeSignals.gem(drop.name,1) || TradeSignals.gem(drop.name,2))) {
+            if (isPickableGemDrop(drop)) {
                 int d=MainObject.getDistance(GameScreen.player.x,GameScreen.player.y,drop.x,drop.y);
                 if (d<best) { best=d; nearest=drop; }
             }
@@ -1031,8 +1104,9 @@ public final class LiveTrade implements TradeEngine.Port {
             view.cargo=Math.max(0,view.cargo)+1; view.cargoRevision++;
             if (freshSummon && summonedKind>=0 && summonedKind<TradeConfig.MAX_CARGO.length) {
                 view.full=view.cargo>=TradeConfig.MAX_CARGO[summonedKind];
-            } else {
-                for (int i=0;i<TradeConfig.ANIMALS.length;i++) if (beast!=null && TradeSignals.animal(beast.name,i)) view.full=view.cargo>=TradeConfig.MAX_CARGO[i];
+            } else if (beast!=null) {
+                int species=TradeSignals.animalSpecies(beast.name);
+                if (species>=0 && species<TradeConfig.MAX_CARGO.length) view.full=view.cargo>=TradeConfig.MAX_CARGO[species];
             }
             if (view.full) { purchaseSent=false; intent=0; menu=null; shop=null; } dismiss(e);
         }

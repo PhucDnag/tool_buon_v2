@@ -15,4 +15,6 @@ public class GlobalService {
  public void useMount(byte by){}
  public int moveCalls, lastMoveX, lastMoveY;
  public void player_move(short x, short y){ moveCalls++; lastMoveX=x; lastMoveY=y; }
+ public int monsterInfoCalls;
+ public void monster_info(short id){ monsterInfoCalls++; }
 }

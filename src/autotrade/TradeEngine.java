@@ -25,7 +25,7 @@ public final class TradeEngine {
     }
     public static final class View {
         public boolean connected=true, dead, animal, atSeller, animalMissing, hasReviveItem;
-        public int market=-1, cargo=-1, hp, maxHp, distance;
+        public int animalId=-1, market=-1, cargo=-1, hp, maxHp, distance;
         public boolean full, gemDrops, inRecoveryMap, portalCrossingGrace;
         public long cargoRevision;
     }
@@ -37,6 +37,7 @@ public final class TradeEngine {
     private int selectedGem, emptyMask, depletedGemsMask, request, pauseState, recoverState, replaceState, previousCargo, buyAttempts;
     private long pickupUntil, due, deadline, stockAt, lastNotice, deathAt, buyRevision, pausedAt, recoverMapArrival;
     private long replaceCooldown;
+    private int replaceCooldownAnimalId=-1;
     private TradeStock stock;
     private boolean returnToMarketAfterRecall, awaitingStock, deathSent, disconnected;
     private boolean waitAtFirstMarket;
@@ -54,7 +55,7 @@ public final class TradeEngine {
         escortAbsentAt=-1;
         replacementCreatesAnimal=false;
         summonRetryPending=false; summonRejections=0;
-        recoverState=0; replaceState=0; buyAttempts=0; replaceCooldown=0; pickupUntil=0; recoverMapArrival=0;
+        recoverState=0; replaceState=0; buyAttempts=0; replaceCooldown=0; replaceCooldownAnimalId=-1; pickupUntil=0; recoverMapArrival=0;
         if (!port.ready()) { status="Chưa xác minh giao thức máy chủ"; return false; }
         market=config.market; gem=config.gem; selectedGem=config.gem; emptyMask=0; depletedGemsMask=0; stock=null;
         returnToMarketAfterRecall=false; state=TO_MARKET; due=now; deadline=0; deathAt=0; deathSent=false;
@@ -118,6 +119,7 @@ public final class TradeEngine {
         view.cargo=0; view.full=false; view.animalMissing=false;
         state=TO_MARKET; stock=null; awaitingStock=false; emptyMask=0; depletedGemsMask=0; due=now+1000;
         recoverState=0; recoverMapArrival=0; escortAbsentAt=-1;
+        replaceCooldown=0; replaceCooldownAnimalId=-1;
         waitAtFirstMarket=false; buyAttempts=0; saleAttempts=0;
         status="Hết thời gian tìm thú; về bãi mua chuyến mới";
     }
@@ -386,15 +388,20 @@ public final class TradeEngine {
         }
         // Replace low-HP animals using their item, then wait for gem pickup.
         // Timer-only trip responses do not provide a cargo count.
+        boolean onReplaceCooldown=now<replaceCooldown
+                && (view.animalId==replaceCooldownAnimalId || (view.animalId<0 && replaceCooldownAnimalId<0));
+        boolean canReplaceLowHp=state==BUY || state==WAIT_BUY || state==STOCK || state==TO_SELL
+                || (state==TO_MARKET && (view.cargo>0 || view.full))
+                || (state==RESYNC && (retryState==TO_SELL || view.cargo>0 || view.full));
         if (view.animal && view.maxHp>0 && (long)view.hp*100 < (long)view.maxHp*TradeConfig.HP[config.hpIndex]
-                && now>=replaceCooldown
-                && (state==BUY || state==WAIT_BUY || state==STOCK || state==TO_SELL)) {
+                && !onReplaceCooldown
+                && canReplaceLowHp) {
             previousCargo=view.cargo>0 ? view.cargo : (previousCargo>0 ? previousCargo : TradeConfig.MAX_CARGO[config.animal]);
-            replaceState=state==TO_SELL ? TO_SELL : TO_MARKET;
+            replaceState=(state==TO_SELL || (state==TO_MARKET && view.market!=market) || (state==RESYNC && retryState==TO_SELL)) ? TO_SELL : TO_MARKET;
             replacementCreatesAnimal=false;
             summonRetryPending=false; summonRejections=0;
             awaitingStock=false; stock=null; state=REPLACE; due=now; port.stopMovement();
-            replaceCooldown=now+30000;
+            replaceCooldown=now+30000; replaceCooldownAnimalId=view.animalId;
         }
         // Fresh inventory resolves the ambiguity; do not keep an otherwise
         // healthy trip idle until the 30-second retry timer expires.
@@ -517,7 +524,7 @@ public final class TradeEngine {
                     status="Đổi thú; chờ thú mới và nhặt lại đá quý";
                 } else if (now>=deadline) {
                     if (view.animal && (view.cargo>0 || view.full)) {
-                        state=replaceState; due=now; replaceCooldown=now+30000;
+                        state=replaceState; due=now; replaceCooldown=now+30000; replaceCooldownAnimalId=view.animalId;
                         status="Không cất được thú; tiếp tục buôn";
                     } else resync(replaceState,view,"Chưa xác nhận được cất thú để thay",now);
                 }
@@ -529,8 +536,8 @@ public final class TradeEngine {
                     summonRetryPending=false; port.summon(config.animal);
                     status="Thả thú mới để nhặt lại đá quý";
                 }
-                if (view.animal && !view.gemDrops && now>=pickupUntil && (view.cargo>0 || view.full)) {
-                    replaceCooldown=now+30000;
+                if (view.animal && (view.full || (!view.gemDrops && now>=pickupUntil && view.cargo>0))) {
+                    replaceCooldown=0; replaceCooldownAnimalId=-1;
                     state=replaceState; due=now;
                     break;
                 }
@@ -551,7 +558,7 @@ public final class TradeEngine {
                         state=RECALL; due=now;
                         status="Sau 40s chưa nhặt được hàng; hủy thú để mua chuyến mới";
                     } else if (view.cargo>0 || view.full) {
-                        replaceCooldown=now+30000; state=replaceState; due=now;
+                        replaceCooldown=0; replaceCooldownAnimalId=-1; state=replaceState; due=now;
                         status="Tiếp tục chuyến với số hàng đã nhặt được";
                     }
                 }
@@ -566,7 +573,7 @@ public final class TradeEngine {
                     }
                     port.resetLostTrip(); state=TO_MARKET; due=now;
                 } else if (view.cargoRevision>syncRevision && view.cargo>=0) {
-                    saleAttempts=0; buyAttempts=0; replaceCooldown=now+30000;
+                    saleAttempts=0; buyAttempts=0;
                     if (retryState==RECALL && view.cargo==0 && !view.gemDrops) {
                         returnToMarketAfterRecall=true; state=RECALL;
                     } else state=retryState==TO_SELL ? TO_SELL : TO_MARKET;

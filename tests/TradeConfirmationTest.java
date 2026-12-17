@@ -1132,6 +1132,74 @@ public final class TradeConfirmationTest {
                 "Freshly summoned Bò vàng immediately detects 24/24 full and starts escorting to Graham");
         }
 
+        // --- Regression: 'Lừa trắng' map beast + 'Lừa vàng' cargo shop + foreign '[Khoá]' drop + consecutive <50% HP replacements ---
+        {
+            start();
+            GameCanvas.loadmap.idMap=45; GameCanvas.loadmap.nameMap="Cổng vào Hạ giới";
+            Item donkeyItem=new Item(); donkeyItem.Id=240; donkeyItem.ItemCatagory=4; donkeyItem.itemName="Lừa vàng"; donkeyItem.numPotion=5;
+            Item.VecInvetoryPlayer.addElement(donkeyItem);
+            TradeConfig cfg50=new TradeConfig(); cfg50.animal=0; cfg50.gem=2; cfg50.market=1; cfg50.hpIndex=1; // Đổi HP < 50%
+            LiveTrade bridge=new LiveTrade(cfg50,new MapGraph());
+            bridge.toggle(1000);
+            bridge.engine.state=TradeEngine.TO_SELL;
+            bridge.view.cargo=6; bridge.view.full=true;
+            MainObject beast1=new MainObject(); beast1.ID=1101; beast1.name="Lừa trắng"; beast1.tradeAnimal=true; beast1.owner=GameScreen.player.name;
+            beast1.x=200; beast1.y=200; beast1.hp=100000; beast1.maxHp=100000;
+            int hpSyncBefore=net.monsterInfoCalls;
+            bridge.tick(beast1,1500);
+            check(net.monsterInfoCalls>hpSyncBefore,"Periodic monster_info syncs trade beast HP against off-screen attacks");
+
+            // Bandit drops Beast #1 to 49% (< 50% threshold)
+            int bridgePotions=net.potionCalls;
+            beast1.hp=49000;
+            bridge.tick(beast1,2000);
+            check(bridge.engine.state==TradeEngine.WAIT_REPLACE && net.potionCalls==bridgePotions+1,
+                "Beast #1 replaces immediately as soon as HP drops below 50% (49000/100000)");
+
+            // Replacement prompt removes Beast #1 and spawns Beast #2 ('Lừa trắng'), while another player's locked gem sits on the bridge
+            MainObject foreignLocked=new MainObject(); foreignLocked.ID=7701; foreignLocked.typeObject=4;
+            foreignLocked.name="Kim cương [Khoá]"; foreignLocked.x=200; foreignLocked.y=200;
+            GameScreen.Vecplayers.addElement(foreignLocked);
+            bridge.tick(null,2500);
+            MainObject beast2=new MainObject(); beast2.ID=1102; beast2.name="Lừa trắng"; beast2.tradeAnimal=true; beast2.owner=GameScreen.player.name;
+            beast2.x=200; beast2.y=200; beast2.hp=100000; beast2.maxHp=100000;
+            bridge.tick(beast2,3000);
+            check(bridge.engine.state==TradeEngine.WAIT_NEW,"New donkey enters WAIT_NEW");
+            check(bridge.cargoShop(sixCargo(),13,11,"Lừa vàng"),
+                "SHOP_VANTIEU titled 'Lừa vàng' is accepted for map Monstervantieu named 'Lừa trắng'");
+            bridge.tick(beast2,3200);
+            check(bridge.view.cargo==6 && bridge.view.full && !bridge.view.gemDrops && bridge.engine.state==TradeEngine.TO_SELL,
+                "Full 6/6 cargo on new donkey immediately exits WAIT_NEW to TO_SELL despite foreign [Khoá] gem on ground");
+
+            // Consecutive <50% HP hit on Beast #2 just 5 seconds later (inside old 30s cooldown window!) MUST replace immediately at 48%, NOT wait until 25%!
+            bridgePotions=net.potionCalls;
+            beast2.hp=48000;
+            bridge.tick(beast2,8000);
+            check(bridge.engine.state==TradeEngine.WAIT_REPLACE && net.potionCalls==bridgePotions+1,
+                "New replacement Beast #2 is not blocked by old 30s replaceCooldown and replaces immediately at 48% HP");
+
+            // Partial cargo (4/6) + unpickable foreign 'Saphia [Khoá]' drop: ignores foreign drop after bounded attempts and resumes escort
+            GameScreen.Vecplayers.removeElement(foreignLocked);
+            MainObject foreignSaphia=new MainObject(); foreignSaphia.ID=7702; foreignSaphia.typeObject=4;
+            foreignSaphia.name="Saphia [Khoá]"; foreignSaphia.x=200; foreignSaphia.y=200;
+            GameScreen.Vecplayers.addElement(foreignSaphia);
+            bridge.tick(null,8500);
+            MainObject beast3=new MainObject(); beast3.ID=1103; beast3.name="Lừa trắng"; beast3.tradeAnimal=true; beast3.owner=GameScreen.player.name;
+            beast3.x=200; beast3.y=200; beast3.hp=100000; beast3.maxHp=100000;
+            bridge.tick(beast3,9000);
+            check(bridge.cargoShop(fourCargo(),13,11,"Hành trang Lừa"),
+                "SHOP_VANTIEU titled 'Hành trang Lừa' updates partial cargo 4/6 on 'Lừa trắng'");
+            long pickTime=9300;
+            for (int attempt=0;attempt<10;attempt++) {
+                bridge.tick(beast3,pickTime);
+                pickTime+=350;
+            }
+            bridge.tick(beast3,pickTime+2200);
+            check(!bridge.view.gemDrops && bridge.view.cargo==4 && bridge.engine.state==TradeEngine.TO_SELL,
+                "Unpickable foreign [Khoá] drop is ignored after bounded attempts so partial 4/6 cargo resumes TO_SELL instead of freezing 60s");
+            GameScreen.Vecplayers.removeElement(foreignSaphia);
+        }
+
         System.out.println("PASS trade confirmation and purchasing: "+checks+" assertions");
     }
 }

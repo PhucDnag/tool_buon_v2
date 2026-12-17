@@ -40,6 +40,9 @@ Nhấp đúp chuột vào **`AccountManager.bat`** (hoặc chạy `.\Start-Manag
   * Tự động khôi phục cửa sổ thu nhỏ và đưa lên trước màn hình để dễ dàng quan sát mọi nick cùng lúc.
 * **Tự động đổi tên cửa sổ game**:
   * Tự động gắn nhãn tiêu đề cửa sổ theo tên tài khoản: `Knight Online [MãID] - Tên gợi nhớ (NV X)` giúp dễ dàng phân biệt trên thanh Taskbar.
+* **Ẩn/Hiện tab game & Tự dọn RAM tối ưu cho VPS**:
+  * **Ẩn tất cả / Hiện tất cả**: Ẩn sạch cửa sổ game xuống nền (hỗ trợ cả tiến trình con khi chạy qua trình bọc Java trên VPS/máy ảo), tự ngắt luồng vẽ ngầm và hạ mức ưu tiên CPU (`BelowNormal`) để chống tràn CPU.
+  * **Tự dọn RAM (Select chu kỳ: Tắt / 1 / 3 / 5 / 10 / 15 / 30 / 60 phút) & Dọn RAM ngay**: Tự động thu hồi bộ nhớ Java lúc auto rảnh kết hợp giải phóng Working Set RAM của toàn bộ tab game và trình quản lý theo chu kỳ đã chọn mà không gây giật lag.
 * **Tự động mở lại khi văng/crash (Crash Watchdog)**:
   * Tích chọn `Watchdog` cho từng nick: nếu nick bị văng hoặc crash bất ngờ, hệ thống sẽ tự động khởi động lại sau 5 giây.
 

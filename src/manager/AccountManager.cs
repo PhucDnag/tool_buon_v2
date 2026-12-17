@@ -104,36 +104,69 @@ namespace PhucHsoManager
             }
             return found.Length > 0 ? Portable(root, found) : "";
         }
+        public static bool IsJavaShimPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string normalized = path.Replace('/', '\\');
+            return normalized.IndexOf(@"\javapath\", StringComparison.OrdinalIgnoreCase) >= 0
+                || normalized.IndexOf(@"\java8path\", StringComparison.OrdinalIgnoreCase) >= 0
+                || normalized.IndexOf(@"\javapath_target_", StringComparison.OrdinalIgnoreCase) >= 0
+                || normalized.IndexOf(@"\java8path_target_", StringComparison.OrdinalIgnoreCase) >= 0
+                || normalized.IndexOf(@"\system32\", StringComparison.OrdinalIgnoreCase) >= 0
+                || normalized.IndexOf(@"\syswow64\", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
         public static string FindJava(string root, string configured)
         {
-            string found = Existing(root, configured);
-            if (found.Length > 0) return Portable(root, found);
+            string configuredExisting = Existing(root, configured);
+            if (configuredExisting.Length > 0 && !IsJavaShimPath(configuredExisting))
+                return Portable(root, configuredExisting);
             var candidates = new List<string>();
+            var fallbackShims = new List<string>();
+            if (configuredExisting.Length > 0) fallbackShims.Add(configuredExisting);
             candidates.Add(@"runtime\bin\java.exe");
             candidates.Add(@"jre\bin\java.exe");
             candidates.Add(@"java\bin\java.exe");
             foreach (string variable in new string[] { "JAVA_HOME", "JRE_HOME" }) {
                 string home = Environment.GetEnvironmentVariable(variable);
-                if (!string.IsNullOrWhiteSpace(home)) candidates.Add(Path.Combine(home.Trim('"'), @"bin\java.exe"));
+                if (!string.IsNullOrWhiteSpace(home)) {
+                    string candidate = Path.Combine(home.Trim().Trim('"'), @"bin\java.exe");
+                    if (IsJavaShimPath(candidate)) fallbackShims.Add(candidate);
+                    else candidates.Add(candidate);
+                }
             }
-            foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)) {
-                if (string.IsNullOrWhiteSpace(folder)) continue;
-                try { candidates.Add(Path.Combine(folder.Trim().Trim('"'), "java.exe")); } catch { }
-            }
-            foreach (string baseDir in new string[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
-                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), Environment.GetEnvironmentVariable("ProgramW6432") }) {
+            foreach (string baseDir in new string[] {
+                    Environment.GetEnvironmentVariable("ProgramW6432"),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86) }) {
                 if (string.IsNullOrEmpty(baseDir)) continue;
-                foreach (string vendor in new string[] { "Java", "Eclipse Adoptium", "AdoptOpenJDK", "Microsoft", "Amazon Corretto", "Zulu" }) {
+                foreach (string vendor in new string[] { "Java", "Eclipse Adoptium", "AdoptOpenJDK", "Microsoft", "Amazon Corretto", "Zulu", "BellSoft", "SapMachine" }) {
                     try {
-                        string[] homes = Directory.GetDirectories(Path.Combine(baseDir, vendor));
+                        string vendorDir = Path.Combine(baseDir, vendor);
+                        if (!Directory.Exists(vendorDir)) continue;
+                        string[] homes = Directory.GetDirectories(vendorDir);
                         Array.Sort(homes, StringComparer.OrdinalIgnoreCase);
                         Array.Reverse(homes);
-                        foreach (string home in homes) candidates.Add(Path.Combine(home, @"bin\java.exe"));
+                        foreach (string home in homes) {
+                            candidates.Add(Path.Combine(home, @"bin\java.exe"));
+                            candidates.Add(Path.Combine(home, @"jre\bin\java.exe"));
+                        }
                     } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 }
             }
+            foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)) {
+                if (string.IsNullOrWhiteSpace(folder)) continue;
+                try {
+                    string candidate = Path.Combine(folder.Trim().Trim('"'), "java.exe");
+                    if (IsJavaShimPath(candidate)) fallbackShims.Add(candidate);
+                    else candidates.Add(candidate);
+                } catch { }
+            }
             foreach (string candidate in candidates) {
-                found = Existing(root, candidate);
+                string found = Existing(root, candidate);
+                if (found.Length > 0) return Portable(root, found);
+            }
+            foreach (string shim in fallbackShims) {
+                string found = Existing(root, shim);
                 if (found.Length > 0) return Portable(root, found);
             }
             return "";
@@ -155,7 +188,7 @@ namespace PhucHsoManager
             GameJar = "";
             LaunchDelaySeconds = 2;
             RenameWindowTitle = true;
-            MemoryCleanupMinutes = 10;
+            MemoryCleanupMinutes = 5;
         }
 
         public static string SettingsFile
@@ -319,8 +352,15 @@ namespace PhucHsoManager
             } catch (IOException) { return false; } catch (UnauthorizedAccessException) { return false; }
         }
 
+        private Process processField;
+        private bool childAdoptAttempted;
+
         [ScriptIgnore]
-        public Process Process { get; set; }
+        public Process Process
+        {
+            get { return processField; }
+            set { processField = value; childAdoptAttempted = false; }
+        }
 
         [ScriptIgnore]
         public string ControlFile { get; set; }
@@ -377,7 +417,21 @@ namespace PhucHsoManager
             {
                 try
                 {
-                    return Process != null && !Process.HasExited;
+                    if (processField == null) return false;
+                    if (!processField.HasExited) return true;
+                    if (!UserStopped && !childAdoptAttempted)
+                    {
+                        childAdoptAttempted = true;
+                        Process child = Win32.TryAdoptChildProcess(processField);
+                        if (child != null)
+                        {
+                            try { processField.Dispose(); } catch { }
+                            processField = child;
+                            childAdoptAttempted = false;
+                            return true;
+                        }
+                    }
+                    return false;
                 }
                 catch
                 {
@@ -389,8 +443,43 @@ namespace PhucHsoManager
 
     internal static class Win32
     {
+        public const int SW_MINIMIZE = 6;
         public const int SW_RESTORE = 9;
         public const int SW_SHOW = 5;
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
+        private struct PROCESSENTRY32
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool Process32First(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern bool Process32Next(IntPtr hSnapshot, ref PROCESSENTRY32 lppe);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(IntPtr hProcess, out long lpCreationTime, out long lpExitTime, out long lpKernelTime, out long lpUserTime);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+        [DllImport("kernel32.dll")]
+        private static extern void SetLastError(uint dwErrCode);
 
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -414,9 +503,9 @@ namespace PhucHsoManager
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool MoveWindow(IntPtr hWnd, int X, int Y, int nWidth, int nHeight, bool bRepaint);
 
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-        [DllImport("user32.dll")]
+        [DllImport("user32.dll", SetLastError = true)]
         public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint message, IntPtr wParam, string text, uint flags, uint timeout, out IntPtr result);
@@ -424,10 +513,247 @@ namespace PhucHsoManager
             IntPtr result;
             SendMessageTimeout(handle, 0x000C, IntPtr.Zero, title, 0x0002, 100, out result);
         }
+
+        private static bool TryGetProcessCreationTime(uint pid, out long creationTime)
+        {
+            creationTime = 0;
+            IntPtr hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProcess == IntPtr.Zero) return false;
+            try {
+                long exitTime, kernelTime, userTime;
+                return GetProcessTimes(hProcess, out creationTime, out exitTime, out kernelTime, out userTime);
+            } finally {
+                CloseHandle(hProcess);
+            }
+        }
+
+        public static HashSet<uint> ProcessTreeIds(int pid)
+        {
+            var tree = new HashSet<uint>();
+            if (pid <= 0) return tree;
+            uint root = (uint)pid;
+            tree.Add(root);
+            long rootCreated;
+            bool hasRootTime = TryGetProcessCreationTime(root, out rootCreated);
+            IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == IntPtr.Zero || snap == INVALID_HANDLE_VALUE) return tree;
+            try {
+                var entries = new List<PROCESSENTRY32>();
+                PROCESSENTRY32 entry = new PROCESSENTRY32();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32));
+                if (Process32First(snap, ref entry)) {
+                    do {
+                        entries.Add(entry);
+                    } while (Process32Next(snap, ref entry));
+                }
+                bool added = true;
+                while (added) {
+                    added = false;
+                    for (int i = 0; i < entries.Count; i++) {
+                        uint childId = entries[i].th32ProcessID;
+                        uint parentId = entries[i].th32ParentProcessID;
+                        if (childId == 0 || tree.Contains(childId) || !tree.Contains(parentId)) continue;
+                        if (hasRootTime) {
+                            long childCreated;
+                            if (!TryGetProcessCreationTime(childId, out childCreated) || childCreated < rootCreated) continue;
+                        }
+                        tree.Add(childId);
+                        added = true;
+                    }
+                }
+            } finally {
+                CloseHandle(snap);
+            }
+            return tree;
+        }
+
+        public static Process TryAdoptChildProcess(Process parent)
+        {
+            if (parent == null) return null;
+            int pid;
+            try { pid = parent.Id; } catch { return null; }
+            HashSet<uint> tree = ProcessTreeIds(pid);
+            foreach (uint childId in tree) {
+                if (childId == (uint)pid) continue;
+                try {
+                    Process child = Process.GetProcessById((int)childId);
+                    if (!child.HasExited) return child;
+                    child.Dispose();
+                } catch { }
+            }
+            return null;
+        }
+
+        public static bool KillProcessTree(Process root, int waitMs)
+        {
+            if (root == null) return true;
+            int rootPid;
+            try { rootPid = root.Id; } catch { return true; }
+            uint selfPid = (uint)Process.GetCurrentProcess().Id;
+            HashSet<uint> tree = ProcessTreeIds(rootPid);
+            foreach (uint pid in tree) {
+                if (pid == (uint)rootPid || pid == selfPid) continue;
+                try {
+                    using (Process child = Process.GetProcessById((int)pid)) {
+                        if (!child.HasExited) {
+                            child.Kill();
+                            child.WaitForExit(waitMs);
+                        }
+                    }
+                } catch { }
+            }
+            try {
+                if (!root.HasExited && (uint)rootPid != selfPid) {
+                    root.Kill();
+                    if (!root.WaitForExit(waitMs)) return false;
+                }
+            } catch {
+                try { if (!root.HasExited) return false; } catch { }
+            }
+            return true;
+        }
+
+        [DllImport("psapi.dll", SetLastError = true)]
+        private static extern bool EmptyWorkingSet(IntPtr hProcess);
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WINDOWPLACEMENT
+        {
+            public int length;
+            public int flags;
+            public int showCmd;
+            public Point ptMinPosition;
+            public Point ptMaxPosition;
+            public WindowRect rcNormalPosition;
+        }
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool GetWindowPlacement(IntPtr hWnd, ref WINDOWPLACEMENT lpwndpl);
+
+        public static long TrimProcessTreeMemory(int pid)
+        {
+            if (pid <= 0) return 0;
+            uint selfPid = (uint)Process.GetCurrentProcess().Id;
+            HashSet<uint> tree = ProcessTreeIds(pid);
+            long freedBytes = 0;
+            foreach (uint targetPid in tree) {
+                if (targetPid == 0 || targetPid == selfPid) continue;
+                try {
+                    using (Process proc = Process.GetProcessById((int)targetPid)) {
+                        if (proc.HasExited) continue;
+                        long before = 0;
+                        try { before = proc.WorkingSet64; } catch { }
+                        try { EmptyWorkingSet(proc.Handle); } catch { }
+                        try {
+                            proc.Refresh();
+                            long after = proc.WorkingSet64;
+                            if (before > after) freedBytes += (before - after);
+                        } catch { }
+                    }
+                } catch { }
+            }
+            return freedBytes;
+        }
+
+        public static long TrimSelfMemory()
+        {
+            try {
+                GC.Collect(1, GCCollectionMode.Optimized);
+                using (Process self = Process.GetCurrentProcess()) {
+                    long before = self.WorkingSet64;
+                    EmptyWorkingSet(self.Handle);
+                    self.Refresh();
+                    long after = self.WorkingSet64;
+                    return before > after ? (before - after) : 0;
+                }
+            } catch { return 0; }
+        }
+
+        public static void SetProcessTreeBackgroundMode(int pid, bool background)
+        {
+            if (pid <= 0) return;
+            uint selfPid = (uint)Process.GetCurrentProcess().Id;
+            if ((uint)pid == selfPid) return;
+            HashSet<uint> tree = ProcessTreeIds(pid);
+            foreach (uint targetPid in tree) {
+                if (targetPid == 0 || targetPid == selfPid) continue;
+                try {
+                    using (Process proc = Process.GetProcessById((int)targetPid)) {
+                        if (proc.HasExited) continue;
+                        proc.PriorityClass = background ? ProcessPriorityClass.BelowNormal : ProcessPriorityClass.Normal;
+                        if (background) {
+                            try { EmptyWorkingSet(proc.Handle); } catch { }
+                        }
+                    }
+                } catch { }
+            }
+        }
+
+        public static bool HideWindow(IntPtr handle, out bool accessDenied)
+        {
+            accessDenied = false;
+            if (handle == IntPtr.Zero || !IsWindow(handle)) return false;
+            var kind = new StringBuilder(64);
+            GetClassName(handle, kind, kind.Capacity);
+            if (kind.ToString().Equals("SunAwtFrame", StringComparison.Ordinal) && !IsIconic(handle)) {
+                ShowWindowAsync(handle, SW_MINIMIZE);
+            }
+            SetLastError(0);
+            bool ok = ShowWindowAsync(handle, 0);
+            if (!ok) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 5) { accessDenied = true; return false; }
+                SetLastError(0);
+                ok = ShowWindow(handle, 0);
+                if (!ok && Marshal.GetLastWin32Error() == 5) { accessDenied = true; return false; }
+            }
+            return true;
+        }
+
+        public static bool RestoreWindow(IntPtr handle, out bool accessDenied)
+        {
+            accessDenied = false;
+            if (handle == IntPtr.Zero || !IsWindow(handle)) return false;
+            SetLastError(0);
+            bool ok = ShowWindowAsync(handle, SW_RESTORE);
+            if (!ok) {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 5) { accessDenied = true; return false; }
+                SetLastError(0);
+                ShowWindow(handle, SW_RESTORE);
+                if (Marshal.GetLastWin32Error() == 5) { accessDenied = true; return false; }
+            }
+            return true;
+        }
+
+        public static bool GetRestoredSize(IntPtr handle, out Size size)
+        {
+            size = Size.Empty;
+            if (IsIconic(handle)) {
+                WINDOWPLACEMENT wp = new WINDOWPLACEMENT();
+                wp.length = Marshal.SizeOf(typeof(WINDOWPLACEMENT));
+                if (GetWindowPlacement(handle, ref wp)) {
+                    int w = wp.rcNormalPosition.Right - wp.rcNormalPosition.Left;
+                    int h = wp.rcNormalPosition.Bottom - wp.rcNormalPosition.Top;
+                    if (w > 0 && h > 0) { size = new Size(w, h); return true; }
+                }
+            }
+            WindowRect rect;
+            if (GetWindowRect(handle, out rect)) {
+                size = new Size(rect.Right - rect.Left, rect.Bottom - rect.Top);
+                return true;
+            }
+            return false;
+        }
+
         public static List<IntPtr> VisibleWindows(int pid) {
             var result = new List<IntPtr>();
+            HashSet<uint> pids = ProcessTreeIds(pid);
+            if (pids.Count == 0) return result;
             EnumWindows(delegate(IntPtr h, IntPtr unused) {
-                if (IsWindowVisible(h) && MainWindowScore(h, pid) >= 0) result.Add(h);
+                if (IsWindowVisible(h) && ScoreWindowForTree(h, pids) >= 0) result.Add(h);
                 return true;
             }, IntPtr.Zero);
             return result;
@@ -436,9 +762,9 @@ namespace PhucHsoManager
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int count);
+        internal static extern int GetClassName(IntPtr hWnd, StringBuilder name, int count);
         [DllImport("user32.dll")]
-        private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+        internal static extern IntPtr GetWindow(IntPtr hWnd, uint command);
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int width, int height, uint flags);
         [StructLayout(LayoutKind.Sequential)]
@@ -451,12 +777,9 @@ namespace PhucHsoManager
                 && Math.Abs(rect.Top - target.Y) <= 2;
         }
 
-
-        public static int MainWindowScore(IntPtr handle, int pid)
+        private static int ScoreWindowForOwner(IntPtr handle)
         {
-            uint owner;
-            GetWindowThreadProcessId(handle, out owner);
-            if (owner != pid || GetWindow(handle, 4) != IntPtr.Zero) return -1;
+            if (GetWindow(handle, 4) != IntPtr.Zero) return -1;
             var title = new StringBuilder(256);
             var windowClass = new StringBuilder(256);
             GetWindowText(handle, title, title.Capacity);
@@ -466,17 +789,43 @@ namespace PhucHsoManager
             if (name.Length == 0 || name.Contains("Default IME") || name.Contains("MSCTFIME")
                 || name.Equals("theAwtToolkitWindow", StringComparison.OrdinalIgnoreCase)
                 || kind.IndexOf("IME", StringComparison.OrdinalIgnoreCase) >= 0
+                || kind.StartsWith("Cicero", StringComparison.OrdinalIgnoreCase)
+                || kind.StartsWith("UAC", StringComparison.OrdinalIgnoreCase)
                 || (kind.StartsWith("SunAwt", StringComparison.OrdinalIgnoreCase) && !awtFrame)) return -1;
             return (awtFrame ? 10 : 0) + (IsWindowVisible(handle) ? 1 : 0);
+        }
+
+        internal static int ScoreWindowForTree(IntPtr handle, HashSet<uint> pids)
+        {
+            if (handle == IntPtr.Zero || pids == null || pids.Count == 0) return -1;
+            uint owner;
+            GetWindowThreadProcessId(handle, out owner);
+            if (owner == 0 || !pids.Contains(owner)) return -1;
+            return ScoreWindowForOwner(handle);
+        }
+
+        public static int MainWindowScore(IntPtr handle, int pid)
+        {
+            if (handle == IntPtr.Zero || pid <= 0) return -1;
+            uint owner;
+            GetWindowThreadProcessId(handle, out owner);
+            if (owner == 0) return -1;
+            if (owner != (uint)pid) {
+                HashSet<uint> tree = ProcessTreeIds(pid);
+                if (!tree.Contains(owner)) return -1;
+            }
+            return ScoreWindowForOwner(handle);
         }
 
         public static IntPtr FindMainWindow(int pid)
         {
             IntPtr found = IntPtr.Zero;
             int bestScore = -1;
+            HashSet<uint> pids = ProcessTreeIds(pid);
+            if (pids.Count == 0) return IntPtr.Zero;
             EnumWindows(delegate (IntPtr hWnd, IntPtr lParam)
             {
-                int score = MainWindowScore(hWnd, pid);
+                int score = ScoreWindowForTree(hWnd, pids);
                 if (score > bestScore) { bestScore = score; found = hWnd; }
                 return true;
             }, IntPtr.Zero);
@@ -980,7 +1329,21 @@ namespace PhucHsoManager
         private readonly Queue<AccountItem> pendingLaunches = new Queue<AccountItem>();
         private bool accountsLoadFailed;
         private bool allHidden;
+        private int lastRunningCount = -1;
+        private ComboBox cmbRamCleanup;
+        private bool updatingRamCombo;
+        private int ramCleanupBusy;
+        private DateTime nextAutoRamCleanup = DateTime.MinValue;
         private ToolStripStatusLabel lblGold;
+
+        private sealed class RamCleanupOption
+        {
+            public readonly int Minutes;
+            public readonly string Label;
+            public RamCleanupOption(int minutes, string label) { Minutes = minutes; Label = label; }
+            public override string ToString() { return Label; }
+        }
+        private static readonly int[] PresetRamIntervals = new int[] { 0, 1, 3, 5, 10, 15, 30, 60 };
 
         private static string AccountsFile
         {
@@ -993,6 +1356,8 @@ namespace PhucHsoManager
             settings = AppSettings.Load();
             if (!string.IsNullOrEmpty(javaOverride)) settings.JavaPath = javaOverride;
             InitializeComponent();
+            SyncRamCleanupSelector();
+            ResetAutoRamCleanupSchedule();
             Disposed += delegate { if (tileTimer != null) { tileTimer.Stop(); tileTimer.Dispose(); tileTimer = null; } };
             LoadAccounts();
             StartTimer();
@@ -1066,7 +1431,22 @@ namespace PhucHsoManager
             showAll.Click += delegate { SetAllVisible(true); };
             Button stopAll = CreateButton("Tắt tất cả game", Color.White, Color.Black);
             stopAll.Click += delegate { StopAll(); };
-            windowTools.Controls.AddRange(new Control[] { hideAll, showAll, stopAll });
+            Label lblRamCleanup = new Label {
+                Text = "Tự dọn RAM:",
+                AutoSize = true,
+                ForeColor = Color.FromArgb(40, 48, 56),
+                Margin = new Padding(12, 7, 4, 0)
+            };
+            cmbRamCleanup = new ComboBox {
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 128,
+                Font = new Font("Segoe UI", 9F),
+                Margin = new Padding(0, 4, 6, 0)
+            };
+            cmbRamCleanup.SelectedIndexChanged += CmbRamCleanup_SelectedIndexChanged;
+            Button cleanRamNow = CreateButton("Dọn RAM ngay", Color.White, Color.Black);
+            cleanRamNow.Click += delegate { TriggerRamCleanup(false); };
+            windowTools.Controls.AddRange(new Control[] { hideAll, showAll, stopAll, lblRamCleanup, cmbRamCleanup, cleanRamNow });
             pnlToolbar.Controls.Add(windowTools);
             pnlToolbar.Controls.Add(toolbarRow2);
             pnlToolbar.Controls.Add(toolbarRow1);
@@ -1462,6 +1842,10 @@ namespace PhucHsoManager
                     runningCount++;
 
                     // Find window and set custom title
+                    if (acc.WindowHandle != IntPtr.Zero && !Win32.IsWindow(acc.WindowHandle))
+                    {
+                        acc.WindowHandle = IntPtr.Zero;
+                    }
                     if (acc.WindowHandle == IntPtr.Zero)
                     {
                         acc.WindowHandle = Win32.FindMainWindow(acc.Process.Id);
@@ -1474,6 +1858,7 @@ namespace PhucHsoManager
                     if (acc.Background && acc.WindowHandle != IntPtr.Zero && Win32.IsWindowVisible(acc.WindowHandle))
                     {
                         ApplyWindowVisibility(acc, false);
+                        QueueRuntimeSettings(acc);
                     }
                 }
                 else
@@ -1493,6 +1878,11 @@ namespace PhucHsoManager
                             acc.NextRestartAt = DateTime.MinValue;
                             LaunchProcess(acc);
                         }
+                    }
+                    else if (acc.Process != null && acc.Process.HasExited)
+                    {
+                        try { acc.Process.Dispose(); } catch { }
+                        acc.Process = null;
                     }
                 }
             }
@@ -1515,10 +1905,32 @@ namespace PhucHsoManager
             foreach (var acc in accounts) { totalGold += acc.TradeGold; unmeasured += acc.UnmeasuredSales; successful += acc.SuccessfulTrips; failed += acc.FailedTrips; }
             string goldText = string.Format("Tổng vàng bán hàng: {0:N0} (chưa trừ vốn) | Thành công: {2:N0} | Chưa thành công: {3:N0} | Chưa rõ số vàng: {1:N0}", totalGold, unmeasured, successful, failed);
             if (lblGold.Text != goldText) lblGold.Text = goldText;
-            dgvAccounts.InvalidateColumn(13);
 
-            dgvAccounts.InvalidateColumn(10);
-            dgvAccounts.InvalidateColumn(11);
+            if (runningCount > 0 || runningCount != lastRunningCount)
+            {
+                lastRunningCount = runningCount;
+                dgvAccounts.InvalidateColumn(10);
+                dgvAccounts.InvalidateColumn(11);
+            }
+
+            int cleanupMins = Math.Max(0, Math.Min(120, settings.MemoryCleanupMinutes));
+            if (cleanupMins > 0)
+            {
+                DateTime utcNow = DateTime.UtcNow;
+                if (nextAutoRamCleanup == DateTime.MinValue)
+                {
+                    nextAutoRamCleanup = utcNow.AddMinutes(cleanupMins);
+                }
+                else if (utcNow >= nextAutoRamCleanup)
+                {
+                    nextAutoRamCleanup = utcNow.AddMinutes(cleanupMins);
+                    TriggerRamCleanup(true);
+                }
+            }
+            else
+            {
+                nextAutoRamCleanup = DateTime.MinValue;
+            }
         }
 
         private void DgvAccounts_CellFormatting(object sender, DataGridViewCellFormattingEventArgs e)
@@ -1782,7 +2194,11 @@ namespace PhucHsoManager
                 List<string> vmArgs = new List<string>();
                 string controlDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "control");
                 Directory.CreateDirectory(controlDir);
-                acc.ControlFile = Path.Combine(controlDir, Guid.NewGuid().ToString("N") + ".cmd");
+                string controlId = !string.IsNullOrEmpty(acc.Id) ? acc.Id : Guid.NewGuid().ToString("N");
+                acc.ControlFile = Path.Combine(controlDir, controlId + ".cmd");
+                foreach (string suffix in new string[] { "", ".stats", ".health", ".proxy", ".runtime" }) {
+                    try { if (File.Exists(acc.ControlFile + suffix)) File.Delete(acc.ControlFile + suffix); } catch { }
+                }
                 acc.SessionGold = acc.SessionUnmeasured = 0;
                 acc.SessionSuccessfulTrips = acc.SessionFailedTrips = 0;
                 acc.Background = allHidden;
@@ -1838,7 +2254,7 @@ namespace PhucHsoManager
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = javaExe,
-                    Arguments = "-Xms32m -Xmx160m -XX:+UseSerialGC -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 -Dsun.java2d.d3d=false -Dsun.java2d.noddraw=true -cp \"" + launcher + ";" + microJar + "\" ManagerLauncher --resizableDevice 300 300 --id \"" + acc.Id + "\" \"" + gameJar + "\"",
+                    Arguments = "-Xms32m -Xmx160m -XX:+UseSerialGC -XX:MinHeapFreeRatio=15 -XX:MaxHeapFreeRatio=30 -Dsun.java2d.d3d=false -Dsun.java2d.noddraw=true -Dswing.bufferPerWindow=false -cp \"" + launcher + ";" + microJar + "\" ManagerLauncher --resizableDevice 300 300 --id \"" + acc.Id + "\" \"" + gameJar + "\"",
                     RedirectStandardInput = true,
                     WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
                     UseShellExecute = false,
@@ -1945,12 +2361,11 @@ namespace PhucHsoManager
             ReadStatistics(acc);
             acc.UserStopped = true;
             acc.NextRestartAt = DateTime.MinValue;
-            if (acc.IsRunning)
+            if (acc.Process != null)
             {
                 try
                 {
-                    acc.Process.Kill();
-                    if (!acc.Process.WaitForExit(1500)) {
+                    if (!Win32.KillProcessTree(acc.Process, 1500)) {
                         lblStatus.Text = "Game chưa thoát; hãy thử dừng lại: " + acc.DisplayName;
                         return false;
                     }
@@ -2004,23 +2419,101 @@ namespace PhucHsoManager
             if (File.Exists(target)) File.Replace(temp, target, null); else File.Move(temp, target);
         }
 
+        private void ReattachRunningWindows()
+        {
+            bool needsAttach = false;
+            var ownedPids = new HashSet<uint>();
+            uint selfPid = (uint)Process.GetCurrentProcess().Id;
+            foreach (var acc in accounts) {
+                if (acc.IsRunning) {
+                    try { ownedPids.Add((uint)acc.Process.Id); } catch { }
+                } else if (!acc.UserStopped && !string.IsNullOrEmpty(acc.Id)) {
+                    needsAttach = true;
+                }
+            }
+            if (!needsAttach) return;
+            Win32.EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+                if (Win32.GetWindow(hWnd, 4) != IntPtr.Zero) return true;
+                var kind = new StringBuilder(64);
+                Win32.GetClassName(hWnd, kind, kind.Capacity);
+                if (!kind.ToString().Equals("SunAwtFrame", StringComparison.Ordinal)) return true;
+                var title = new StringBuilder(256);
+                Win32.GetWindowText(hWnd, title, title.Capacity);
+                string text = title.ToString();
+                if (!text.StartsWith("Knight Online [", StringComparison.OrdinalIgnoreCase)) return true;
+                uint owner;
+                Win32.GetWindowThreadProcessId(hWnd, out owner);
+                if (owner == 0 || owner == selfPid || ownedPids.Contains(owner)) return true;
+                foreach (var acc in accounts) {
+                    if (acc.IsRunning || acc.UserStopped || string.IsNullOrEmpty(acc.Id)) continue;
+                    string prefix = "Knight Online [" + acc.Id + "]";
+                    if (!text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    try {
+                        Process proc = Process.GetProcessById((int)owner);
+                        if (proc.HasExited) { proc.Dispose(); break; }
+                        acc.Process = proc;
+                        acc.WindowHandle = hWnd;
+                        if (string.IsNullOrEmpty(acc.ControlFile)) {
+                            string candidateControl = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "control", acc.Id + ".cmd");
+                            if (File.Exists(candidateControl + ".health") || File.Exists(candidateControl + ".runtime") || File.Exists(candidateControl + ".stats")) {
+                                acc.ControlFile = candidateControl;
+                            }
+                        }
+                        acc.Background = !Win32.IsWindowVisible(hWnd);
+                        if (acc.Background && !acc.HiddenWindows.Contains(hWnd)) acc.HiddenWindows.Add(hWnd);
+                        try { acc.StartTime = proc.StartTime; } catch { acc.StartTime = DateTime.Now; }
+                        ownedPids.Add(owner);
+                    } catch { }
+                    break;
+                }
+                return true;
+            }, IntPtr.Zero);
+        }
+
         private void SetAllVisible(bool visible)
         {
             allHidden = !visible;
+            ReattachRunningWindows();
+            int runningAccounts = 0;
+            bool anyAccessDenied = false;
             foreach (var acc in accounts) {
                 if (!acc.IsRunning) continue;
-                IntPtr handle = AccountWindow(acc);
+                runningAccounts++;
+                AccountWindow(acc);
                 acc.Background = !visible;
-                ApplyWindowVisibility(acc, visible);
+                bool denied;
+                SetAccountWindowVisibility(acc, visible, out denied);
+                if (denied) anyAccessDenied = true;
                 QueueRuntimeSettings(acc);
             }
-            lblStatus.Text = visible ? "Đã hiện tất cả game." : "Đã ẩn tất cả game; auto vẫn chạy nền.";
+            if (anyAccessDenied) {
+                lblStatus.Text = "Windows chặn ẩn/hiện cửa sổ do lệch quyền Administrator. Hãy chạy AccountManager bằng Run as administrator.";
+            } else if (runningAccounts == 0) {
+                lblStatus.Text = visible
+                    ? "Chưa có bản game nào đang được quản lý để hiện."
+                    : "Chưa có bản game nào đang được quản lý. Hãy mở game từ AccountManager để ẩn/hiện.";
+            } else {
+                lblStatus.Text = visible
+                    ? string.Format("Đã hiện tất cả game ({0} nick).", runningAccounts)
+                    : string.Format("Đã ẩn tất cả game ({0} nick); auto vẫn chạy nền.", runningAccounts);
+            }
         }
 
         private void QueueRuntimeSettings(AccountItem acc)
         {
             ThreadPool.QueueUserWorkItem(delegate {
-                try { lock (acc) { WriteRuntimeSettings(acc); } }
+                try {
+                    int pid = 0;
+                    bool bg = false;
+                    lock (acc) {
+                        WriteRuntimeSettings(acc);
+                        bg = acc.Background;
+                        if (acc.IsRunning) {
+                            try { pid = acc.Process.Id; } catch { }
+                        }
+                    }
+                    if (pid > 0) Win32.SetProcessTreeBackgroundMode(pid, bg);
+                }
                 catch (Exception ex) {
                     try { if (!IsDisposed && IsHandleCreated) BeginInvoke(new MethodInvoker(delegate {
                         lblStatus.Text = "Đã gửi lệnh cửa sổ; chưa lưu được chế độ tiết kiệm CPU: " + ex.Message;
@@ -2031,20 +2524,43 @@ namespace PhucHsoManager
 
         private void ApplyWindowVisibility(AccountItem acc, bool visible)
         {
-            if (!acc.IsRunning) return;
+            bool denied;
+            SetAccountWindowVisibility(acc, visible, out denied);
+        }
+
+        private int SetAccountWindowVisibility(AccountItem acc, bool visible, out bool accessDenied)
+        {
+            accessDenied = false;
+            if (!acc.IsRunning) return 0;
             int pid = acc.Process.Id;
+            int affected = 0;
             if (!visible) {
-                foreach (IntPtr h in Win32.VisibleWindows(pid)) {
+                List<IntPtr> targets = Win32.VisibleWindows(pid);
+                if (acc.WindowHandle != IntPtr.Zero && Win32.IsWindow(acc.WindowHandle)
+                    && Win32.IsWindowVisible(acc.WindowHandle) && !targets.Contains(acc.WindowHandle)) {
+                    targets.Add(acc.WindowHandle);
+                }
+                foreach (IntPtr h in targets) {
                     if (!acc.HiddenWindows.Contains(h)) acc.HiddenWindows.Add(h);
-                    Win32.ShowWindowAsync(h, 0);
+                    bool denied;
+                    if (Win32.HideWindow(h, out denied)) affected++;
+                    if (denied) accessDenied = true;
                 }
             } else {
+                HashSet<uint> pids = Win32.ProcessTreeIds(pid);
                 if (acc.WindowHandle != IntPtr.Zero && !acc.HiddenWindows.Contains(acc.WindowHandle)) acc.HiddenWindows.Add(acc.WindowHandle);
+                IntPtr discovered = Win32.FindMainWindow(pid);
+                if (discovered != IntPtr.Zero && !acc.HiddenWindows.Contains(discovered)) acc.HiddenWindows.Add(discovered);
                 foreach (IntPtr h in acc.HiddenWindows) {
-                    if (Win32.MainWindowScore(h, pid) >= 0) Win32.ShowWindowAsync(h, Win32.SW_RESTORE);
+                    if (Win32.ScoreWindowForTree(h, pids) >= 0 || (h == acc.WindowHandle && Win32.IsWindow(h))) {
+                        bool denied;
+                        if (Win32.RestoreWindow(h, out denied)) affected++;
+                        if (denied) accessDenied = true;
+                    }
                 }
                 acc.HiddenWindows.Clear();
             }
+            return affected;
         }
 
         private void TileWindows()
@@ -2052,14 +2568,14 @@ namespace PhucHsoManager
             if (tileTimer != null) { tileTimer.Stop(); tileTimer.Dispose(); tileTimer = null; }
             SetAllVisible(true);
             var handles = new List<IntPtr>();
-            var owners = new List<int>();
+            var owners = new List<HashSet<uint>>();
             // Follow the order actually displayed in the account table.
             foreach (DataGridViewRow row in dgvAccounts.Rows) {
                 var acc = row.DataBoundItem as AccountItem;
                 if (acc == null || !acc.IsRunning) continue;
                 IntPtr handle = AccountWindow(acc);
                 if (handle != IntPtr.Zero && !handles.Contains(handle)) {
-                    handles.Add(handle); owners.Add(acc.Process.Id);
+                    handles.Add(handle); owners.Add(Win32.ProcessTreeIds(acc.Process.Id));
                 }
             }
             if (handles.Count == 0) {
@@ -2075,15 +2591,15 @@ namespace PhucHsoManager
             timer.Tick += delegate {
                 var sizes = new Size[handles.Count];
                 for (int i = 0; i < handles.Count; i++) {
-                    Win32.WindowRect rect;
-                    if (Win32.GetWindowRect(handles[i], out rect))
-                        sizes[i] = new Size(rect.Right - rect.Left, rect.Bottom - rect.Top);
+                    Size restored;
+                    if (Win32.GetRestoredSize(handles[i], out restored))
+                        sizes[i] = restored;
                 }
                 Rectangle[] layout = WindowLayout.Arrange(area, sizes);
                 int placed = 0;
                 for (int i = 0; i < handles.Count; i++) {
                     uint owner; Win32.GetWindowThreadProcessId(handles[i], out owner);
-                    if (owner != owners[i] || !Win32.IsWindow(handles[i])) continue;
+                    if (!owners[i].Contains(owner) || !Win32.IsWindow(handles[i])) continue;
                     if (Win32.AtPosition(handles[i], layout[i].Location)) { placed++; continue; }
                     Rectangle box = layout[i];
                     Win32.SetWindowPos(handles[i], IntPtr.Zero, box.X, box.Y, 0, 0, 0x4000 | 0x0004 | 0x0010 | 0x0001 /* SWP_NOSIZE */);
@@ -2230,12 +2746,119 @@ namespace PhucHsoManager
             }
         }
 
+        private void SyncRamCleanupSelector()
+        {
+            if (cmbRamCleanup == null) return;
+            int current = Math.Max(0, Math.Min(120, settings.MemoryCleanupMinutes));
+            settings.MemoryCleanupMinutes = current;
+            var intervals = new List<int>(PresetRamIntervals);
+            if (!intervals.Contains(current))
+            {
+                intervals.Add(current);
+                intervals.Sort();
+            }
+            updatingRamCombo = true;
+            try
+            {
+                cmbRamCleanup.Items.Clear();
+                int selectedIndex = 0;
+                for (int i = 0; i < intervals.Count; i++)
+                {
+                    int m = intervals[i];
+                    string label = m == 0 ? "Tắt tự dọn" : ("Mỗi " + m + " phút");
+                    cmbRamCleanup.Items.Add(new RamCleanupOption(m, label));
+                    if (m == current) selectedIndex = i;
+                }
+                cmbRamCleanup.SelectedIndex = selectedIndex;
+            }
+            finally
+            {
+                updatingRamCombo = false;
+            }
+        }
+
+        private void ResetAutoRamCleanupSchedule()
+        {
+            int mins = Math.Max(0, Math.Min(120, settings.MemoryCleanupMinutes));
+            nextAutoRamCleanup = mins > 0 ? DateTime.UtcNow.AddMinutes(mins) : DateTime.MinValue;
+        }
+
+        private void CmbRamCleanup_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (updatingRamCombo || cmbRamCleanup == null) return;
+            RamCleanupOption opt = cmbRamCleanup.SelectedItem as RamCleanupOption;
+            if (opt == null) return;
+            settings.MemoryCleanupMinutes = opt.Minutes;
+            ResetAutoRamCleanupSchedule();
+            try { settings.Save(); } catch { }
+            foreach (var acc in accounts) if (acc.IsRunning) QueueRuntimeSettings(acc);
+            if (lblStatus != null)
+            {
+                lblStatus.Text = opt.Minutes > 0
+                    ? string.Format("Đã bật tự động dọn RAM mỗi {0} phút.", opt.Minutes)
+                    : "Đã tắt tự động dọn RAM định kỳ.";
+            }
+        }
+
+        private void TriggerRamCleanup(bool automatic)
+        {
+            if (Interlocked.CompareExchange(ref ramCleanupBusy, 1, 0) != 0) return;
+            ReattachRunningWindows();
+            var targetPids = new List<int>();
+            foreach (var acc in accounts)
+            {
+                if (!acc.IsRunning) continue;
+                try
+                {
+                    int pid = acc.Process.Id;
+                    if (pid > 0 && !targetPids.Contains(pid)) targetPids.Add(pid);
+                }
+                catch { }
+            }
+            int minutes = Math.Max(0, Math.Min(120, settings.MemoryCleanupMinutes));
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    long freedBytes = 0;
+                    for (int i = 0; i < targetPids.Count; i++)
+                    {
+                        freedBytes += Win32.TrimProcessTreeMemory(targetPids[i]);
+                        if (i + 1 < targetPids.Count) Thread.Sleep(15);
+                    }
+                    freedBytes += Win32.TrimSelfMemory();
+                    if (automatic && targetPids.Count == 0) return;
+                    double freedMb = freedBytes / (1024.0 * 1024.0);
+                    string msg = automatic
+                        ? string.Format("Tự dọn RAM ({0} phút): đã tối ưu {1} tab game (giải phóng ~{2:0.#} MB).", minutes, targetPids.Count, freedMb)
+                        : string.Format("Đã dọn RAM cho {0} tab game + trình quản lý (giải phóng ~{1:0.#} MB).", targetPids.Count, freedMb);
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke(new MethodInvoker(delegate
+                            {
+                                if (!IsDisposed && lblStatus != null) lblStatus.Text = msg;
+                            }));
+                        }
+                    }
+                    catch (InvalidOperationException) { }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref ramCleanupBusy, 0);
+                }
+            });
+        }
+
         private void OpenSettings()
         {
             using (SettingsDialog dlg = new SettingsDialog(settings))
             {
                 if (dlg.ShowDialog() == DialogResult.OK)
                 {
+                    SyncRamCleanupSelector();
+                    ResetAutoRamCleanupSchedule();
                     lblStatus.Text = "Đã lưu cài đặt mới.";
                     foreach (var acc in accounts) if (acc.IsRunning) QueueRuntimeSettings(acc);
                 }
@@ -2263,6 +2886,7 @@ namespace PhucHsoManager
                         accounts = list;
                         AccountItem.EnsureUniqueProfiles(accounts);
                         SaveAccounts(); // Migrate legacy plaintext passwords to Windows-protected storage.
+                        ReattachRunningWindows();
                         RefreshGrid();
                         return;
                     }

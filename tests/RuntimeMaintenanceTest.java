@@ -49,10 +49,12 @@ public final class RuntimeMaintenanceTest {
         healthReader=new BufferedReader(new FileReader(control+".health"));
         check(healthReader.readLine().equals((healthNow+3000)+":0:0"),"Login and reconnect disable stall recovery"); healthReader.close();
         write(control+".runtime","1:0"); maintenance.update(1000,control,earnings,false);
+        check(maintenance.isBackground(),"Background mode flag enabled when hidden");
         check(maintenance.paint(1000) && !maintenance.paint(1001) && maintenance.paint(2000),"Hidden render throttled without stopping updates");
         BufferedReader reader=new BufferedReader(new FileReader(control+".stats"));
         check("12345:1:2:0".equals(reader.readLine()),"Telemetry snapshot"); reader.close();
         write(control+".runtime","0:0"); maintenance.update(2000,control,earnings,false);
+        check(!maintenance.isBackground(),"Background mode flag cleared when shown");
         check(maintenance.paint(2001) && maintenance.paint(2002),"Visible rendering restored immediately");
         write(control+".runtime","broken"); maintenance.update(3000,control,earnings,false);
         check(maintenance.paint(3001),"Incomplete settings preserve prior state");
@@ -64,6 +66,33 @@ public final class RuntimeMaintenanceTest {
         check("492345:1:3:1".equals(reader.readLine()),"Failure republishes snapshot without any gold change"); reader.close();
         maintenance.checkMemory(4000);
         maintenance.onMapChange(5000);
-        System.out.println("PASS earnings parsing, telemetry, hidden/visible rendering");
+
+        // Verify bytecode hooks on real patched game classes:
+        // 1. Picked-up Item_Drop immediately marks isRemove=true and cancels bounce timer so it never lingers 60s.
+        GameObjects.MainObject pickedDrop=new GameObjects.MainObject();
+        pickedDrop.ID=701; pickedDrop.typeObject=4; pickedDrop.name="Saphia [Khoá]";
+        pickedDrop.vMax=16; pickedDrop.time=6; pickedDrop.isRemove=false;
+        pickedDrop.setVx_Vy_Item(120,120);
+        check(pickedDrop.isRemove && pickedDrop.time==-1,
+            "Patched MainObject.setVx_Vy_Item immediately removes picked-up drop");
+
+        // 2. Incoming skill damage packet on Monstervantieu updates beast HP immediately without waiting for skill animation.
+        if (GameScreen.GameScreen.Vecplayers==null) GameScreen.GameScreen.Vecplayers=new CLib.mVector();
+        GameObjects.Monstervantieu patchedBeast=new GameObjects.Monstervantieu(8801,127,14,"Lừa trắng",100,100,100000,1);
+        patchedBeast.hp=100000;
+        GameScreen.GameScreen.Vecplayers.addElement(patchedBeast);
+        try {
+            GameObjects.Object_Effect_Skill hit=new GameObjects.Object_Effect_Skill((short)8801,(byte)1);
+            hit.setHP(52000,48000);
+            check(patchedBeast.hp==48000,
+                "Patched Object_Effect_Skill.setHP immediately syncs trade beast HP from server packet");
+            GameObjects.Object_Effect_Skill staleReplay=new GameObjects.Object_Effect_Skill((short)8801,(byte)1);
+            staleReplay.setHP(10000,90000);
+            check(patchedBeast.hp==48000,
+                "Delayed animation replay cannot roll beast HP back above newer packet HP");
+        } finally {
+            GameScreen.GameScreen.Vecplayers.removeElement(patchedBeast);
+        }
+        System.out.println("PASS earnings parsing, telemetry, hidden/visible rendering, pickup & HP hooks");
     }
 }

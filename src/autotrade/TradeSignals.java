@@ -152,6 +152,19 @@ public final class TradeSignals {
         return gem == 0 ? s.indexOf("kim cuong") >= 0 : gem == 1 ? contains(s, new String[]{"rubi", "ruby", "riuby"}) : contains(s, new String[]{"saphia", "sapphire"});
     }
 
+    public static int animalSpecies(String text) {
+        if (text == null) return -1;
+        String s = TradeStock.normalize(text).trim();
+        if (s.length() == 0 || s.indexOf("ngua") >= 0 || s.indexOf("voi") >= 0) return -1;
+        if (s.indexOf("lac da") >= 0) return 1;
+        if (s.indexOf("lua") >= 0 && s.indexOf("rong lua") < 0 && s.indexOf("nhan lua") < 0) return 0;
+        if (s.equals("bo") || contains(s, new String[]{
+            "bo vang", "bo trang", "bo den", "bo rung", "bo buon",
+            "con bo", "thu bo", "hanh trang bo", "thong tin bo"
+        })) return 2;
+        return -1;
+    }
+
     public static boolean animal(String text, int animal) {
         String s = TradeStock.normalize(text);
         if (s.indexOf("trang") >= 0 || s.indexOf("den") >= 0) return false;
